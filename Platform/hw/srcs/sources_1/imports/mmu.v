@@ -44,6 +44,7 @@ module mmu
     ,input          cdma_valid_i
     ,output         cdma_wr_o
     ,output         cdma_rd_o
+    ,output         dcache_busy_o     // mmu_cache_ctrl in FSM_MEM: its address is the D-cache's
 
     // Icache Interface 
     ,output reg     icache_invalidate_o
@@ -129,7 +130,8 @@ mmu_cache_ctrl u_mmu_cache_ctrl(
     .dcache_wb_data_i(data_i),
 
     .mmu_dma_rd_o (cdma_rd_o),
-    .mmu_dma_wr_o (cdma_wr_o)
+    .mmu_dma_wr_o (cdma_wr_o),
+    .mmu_dcache_busy_o (dcache_busy_o)
 );
 
 assign lsu_out_value_o      = dcache_wb_data_value;

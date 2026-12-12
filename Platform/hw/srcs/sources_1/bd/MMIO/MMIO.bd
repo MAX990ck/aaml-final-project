@@ -1741,6 +1741,20 @@
             "direction": "I",
             "left": "31",
             "right": "0"
+          },
+          "coh_req_valid": {
+            "direction": "O"
+          },
+          "coh_req_flush": {
+            "direction": "O"
+          },
+          "coh_req_addr": {
+            "direction": "O",
+            "left": "31",
+            "right": "0"
+          },
+          "coh_req_ack": {
+            "direction": "I"
           }
         },
         "addressing": {
@@ -2090,6 +2104,20 @@
             "direction": "O",
             "left": "31",
             "right": "0"
+          },
+          "npu_coh_req_valid": {
+            "direction": "I"
+          },
+          "npu_coh_req_flush": {
+            "direction": "I"
+          },
+          "npu_coh_req_addr": {
+            "direction": "I",
+            "left": "31",
+            "right": "0"
+          },
+          "npu_coh_req_ack": {
+            "direction": "O"
           }
         },
         "addressing": {
@@ -2281,6 +2309,12 @@
           "icache_axiBus_bridge_0/mem_addr"
         ]
       },
+      "CPU_0_npu_coh_req_ack": {
+        "ports": [
+          "CPU_0/npu_coh_req_ack",
+          "NPU_0/coh_req_ack"
+        ]
+      },
       "CPU_0_npu_funct3": {
         "ports": [
           "CPU_0/npu_funct3",
@@ -2332,6 +2366,24 @@
         "ports": [
           "NPU_0/NPU_out",
           "CPU_0/npu_out"
+        ]
+      },
+      "NPU_0_coh_req_addr": {
+        "ports": [
+          "NPU_0/coh_req_addr",
+          "CPU_0/npu_coh_req_addr"
+        ]
+      },
+      "NPU_0_coh_req_flush": {
+        "ports": [
+          "NPU_0/coh_req_flush",
+          "CPU_0/npu_coh_req_flush"
+        ]
+      },
+      "NPU_0_coh_req_valid": {
+        "ports": [
+          "NPU_0/coh_req_valid",
+          "CPU_0/npu_coh_req_valid"
         ]
       },
       "clk_in_1": {
@@ -2458,11 +2510,11 @@
           "sys_clk",
           "dcache_axiBus_bridge_0/aclk",
           "icache_axiBus_bridge_0/aclk",
-          "axi_uartlite_0/s_axi_aclk",
-          "cpu_psr/slowest_sync_clk",
           "CPU_0/clk",
-          "jtag_axi_0/aclk",
           "NPU_0/clk",
+          "axi_uartlite_0/s_axi_aclk",
+          "jtag_axi_0/aclk",
+          "cpu_psr/slowest_sync_clk",
           "smartconnect_0/aclk"
         ]
       },

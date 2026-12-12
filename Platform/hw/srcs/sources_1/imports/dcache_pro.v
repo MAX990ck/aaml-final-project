@@ -42,6 +42,16 @@ module dcache_pro(
 	input writeback_i,
 	input clean_all_i,       // fence.i: write back every dirty line (level, held until clean_done_o)
 	output clean_done_o,     // one-cycle pulse when the whole-cache writeback walk has finished
+	// NPU coherence walk (dcache_coh_port): the same set walk, limited to the
+	// lines in [walk_lo_i, walk_hi_i) (line addresses = byte address >> 5);
+	// dirty ones are written back, and with walk_flush_i every one in range is
+	// invalidated. Equals a line-by-line clean / flush of the range, at one
+	// cycle per set plus the write-backs.
+	input walk_i,            // level, held until walk_done_o
+	input walk_flush_i,
+	input [26:0] walk_lo_i,
+	input [26:0] walk_hi_i,
+	output walk_done_o,      // one-cycle pulse when the range walk has finished
 	
 	// mem interface //
 	output reg [31:0] mem_addr,
@@ -135,16 +145,38 @@ module dcache_pro(
 	parameter CL_WM = 8;        // fence.i walk: write that line to memory
 	parameter CL_WMEND = 9;     // fence.i walk: wait for the write response, then clear dirty
 	parameter CL_DONE = 10;     // fence.i walk: all 512 sets clean
+	parameter INIT = 11;        // after reset: clear valid / dirty of every set
+	// The valid / dirty bits are LUTRAM, which a reset does not clear, so
+	// lines of the previous program survived a reset; the boot ROM's fence.i
+	// then wrote stale dirty lines over the freshly uploaded program. INIT
+	// walks the 512 sets once (512 cycles, dcache_rdy_o low), dropping every
+	// line without a write-back; the boot ROM only touches UART meanwhile.
 
     reg [3:0]cs, ns;
 
-	// fence.i whole-cache writeback walk state
+	// fence.i whole-cache writeback walk / NPU range walk state
 	reg [8:0]walk_idx;
 	reg walk_way;
 	reg [17:0]walk_tag;
-	wire walk_dty0 = vld_0 & dty_0;
-	wire walk_dty1 = vld_1 & dty_1;
-	assign clean_done_o = (cs == CL_DONE);
+	reg walk_rng;            // 1: NPU range walk, 0: fence.i (every line)
+	reg walk_inv;            // NPU flush: invalidate the lines in range
+	wire walk_in0 = vld_0 & (~walk_rng | ({tag_0, walk_idx} >= walk_lo_i) & ({tag_0, walk_idx} < walk_hi_i));
+	wire walk_in1 = vld_1 & (~walk_rng | ({tag_1, walk_idx} >= walk_lo_i) & ({tag_1, walk_idx} < walk_hi_i));
+	wire walk_dty0 = walk_in0 & dty_0;
+	wire walk_dty1 = walk_in1 & dty_1;
+	assign clean_done_o = (cs == CL_DONE) & ~walk_rng;
+	assign walk_done_o  = (cs == CL_DONE) &  walk_rng;
+
+	always@(posedge clk or negedge rst_n)begin
+		if(!rst_n)begin
+			walk_rng <= 0;
+			walk_inv <= 0;
+		end
+		else if(cs == IDLE)begin
+			walk_rng <= ~clean_all_i & walk_i;
+			walk_inv <= ~clean_all_i & walk_i & walk_flush_i;
+		end
+	end
 
 	always@(posedge clk or negedge rst_n)begin
 		if(!rst_n)begin
@@ -154,6 +186,8 @@ module dcache_pro(
 		end
 		else if(cs == IDLE)
 			walk_idx <= 0;
+		else if(cs == INIT)
+			walk_idx <= walk_idx + 1;
 		else if(cs == CL_SCAN)begin
 			if(walk_dty0 | walk_dty1)begin
 				walk_way <= ~walk_dty0;
@@ -198,7 +232,7 @@ module dcache_pro(
     // state control //
     always@(posedge clk or negedge rst_n)begin //state update
         if(!rst_n)
-            cs <= IDLE;
+            cs <= INIT;
         else
             cs <= ns;
     end
@@ -207,7 +241,7 @@ module dcache_pro(
     always@(*)begin
         ns = IDLE;
 		case(cs)
-			IDLE :  if(clean_all_i)
+			IDLE :  if(clean_all_i | walk_i)
 						ns = CL_SCAN;
 					else if(flush_i | writeback_i)begin
 						ns = (match1 & dty_1 | match0 & dty_0) ? WM : IDLE;
@@ -257,6 +291,10 @@ module dcache_pro(
 					else
 						ns = CL_WMEND;
 			CL_DONE: ns = IDLE;
+			INIT:   if(walk_idx == 9'd511)
+						ns = IDLE;
+					else
+						ns = INIT;
 			default:ns = IDLE;
 		endcase
 	end
@@ -307,8 +345,16 @@ module dcache_pro(
 					end
 				    else if(rm_complete & ~rm_success)
 				        {exception_saf,exception_laf} = {hold_cpu_wr,~hold_cpu_wr};
+			CL_SCAN: if(~(walk_dty0 | walk_dty1))begin   // set done: invalidate its lines in range (NPU flush)
+						wr_vld = {walk_in1 & walk_inv, walk_in0 & walk_inv};
+						wr_dty = {walk_in1 & walk_inv, walk_in0 & walk_inv};
+					end
 			CL_WMEND: if(wm_complete)   // clear dirty even on a failed write, so the walk always terminates
 						wr_dty = {walk_way, ~walk_way};
+			INIT:   begin               // vld_i = dty_i = 0
+						wr_vld = 2'b11;
+						wr_dty = 2'b11;
+					end
 			RECOMP: begin
                         //cpu_wr = {(hold_tag_i == tag_1) & hold_cpu_wr, (hold_tag_i == tag_0) & hold_cpu_wr};
                         cpu_wr = {lru & hold_cpu_wr, ~lru & hold_cpu_wr};
@@ -367,7 +413,7 @@ module dcache_pro(
 			cache_mask = 0;
 			cache_mem_data_i = rm_data;
 			cache_cpu_data_i = 0;end	
-		else if(cs == CL_SCAN || cs == CL_WM || cs == CL_WMEND)begin
+		else if(cs == CL_SCAN || cs == CL_WM || cs == CL_WMEND || cs == INIT)begin
 			cache_tag_i = walk_tag;
 			cache_idx_i = walk_idx;
 			cache_ofs_i = 0;

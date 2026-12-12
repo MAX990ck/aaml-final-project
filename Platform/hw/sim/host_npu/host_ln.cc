@@ -1,0 +1,38 @@
+// Host BERT with the NPU functional model (npu_model.cc): the fused
+// LayerNorm and the elementwise drivers, outputs for every public sample.
+#include <stdio.h>
+#include <string.h>
+#include "data_move_npu.h"
+#include "attn_fuse.h"
+#include "layout_fuse.h"
+#include "npu_final.h"
+#include "layer_norm_npu.h"
+#include "model_data.h"
+#include "model_io.h"
+#include "tensorflow/lite/micro/micro_interpreter.h"
+#include "tflm_ops.h"
+void npu_model_stats(long* cmds, long* toa);
+alignas(16) static uint8_t arena[24 << 20];
+int main(int argc, char** argv) {
+  const tflite::Model* model = tflite::GetModel(g_model);
+  ProjectOpResolver resolver;
+  tflm_register_project_ops(&resolver);
+  if (!(argc > 1 && strcmp(argv[1], "nomodel") == 0)) data_move_set_model(model);
+  tflite::MicroInterpreter it(model, resolver, arena, sizeof(arena));
+  if (it.AllocateTensors() != kTfLiteOk) { printf("alloc failed\n"); return 1; }
+  TfLiteTensor* in0 = it.input(0); TfLiteTensor* in1 = it.input(1); TfLiteTensor* out = it.output(0);
+  for (size_t s = 0; s < model_io_sample_count(); ++s) {
+    model_io_prepare_input(in0, s);
+    model_io_prepare_input(in1, s);
+    if (it.Invoke() != kTfLiteOk) { printf("invoke failed\n"); return 1; }
+    printf("sample %zu raw:", s);
+    for (size_t k = 0; k < out->bytes; ++k) printf(" %02x", out->data.uint8[k]);
+    printf("\n");
+    model_io_verify_output(out, s);
+  }
+  long c, t; npu_model_stats(&c, &t);
+  printf("LayerNorm row parameters on chip: %d, attention tails beside the FC: %d, A loads reused: %d, attention on chip: %d, B prefetched: %d\n", layer_norm_onchip_count(), attn_tail_count(), npu::g_areuse, attn_onchip_count(), npu::g_bprefetch);
+  printf("LayerNorm fused: %d, attention chains fused: %d, head transposes folded: %d, RESHAPE without copy: %d, NPU commands %ld, EW to A %ld\n",
+         layer_norm_fused_count(), attn_fused_count(), layout_fused_count(), data_move_alias_count(), c, t);
+  return 0;
+}

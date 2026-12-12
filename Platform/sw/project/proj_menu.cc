@@ -1,18 +1,18 @@
 #include "proj_menu.h"
 
-#include "platform_test.h"
 #include "menu.h"
+#include "npu_selftest.h"
 
 namespace {
 
 const MenuItem kLabItems[] = {
-    MENU_ITEM('a', "Basic platform tests", platform_test),
+    MENU_ITEM('n', "run NPU self test (FC / BMM vs TFLM)", npu_selftest),
     MENU_END,
 };
 
 const Menu kLabMenu = {
-    "Lab 0: Basic Platform Tests",
-    "lab0",
+    "Lab : Self Test",
+    "lab",
     kLabItems,
 };
 

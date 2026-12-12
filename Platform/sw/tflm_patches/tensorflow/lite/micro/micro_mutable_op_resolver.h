@@ -272,9 +272,9 @@ class MicroMutableOpResolver : public MicroOpResolver {
                       ParseFullyConnected);
   }
 
-  TfLiteStatus AddGather() {
-    return AddBuiltin(BuiltinOperator_GATHER, tflite::Register_GATHER(),
-                      ParseGather);
+  TfLiteStatus AddGather(
+      const TfLiteRegistration& registration = tflite::Register_GATHER()) {
+    return AddBuiltin(BuiltinOperator_GATHER, registration, ParseGather);
   }
 
   TfLiteStatus AddGatherNd() {
@@ -375,8 +375,8 @@ class MicroMutableOpResolver : public MicroOpResolver {
                       ParseMirrorPad);
   }
 
-  TfLiteStatus AddMean() {
-    return AddBuiltin(BuiltinOperator_MEAN, Register_MEAN(), ParseReducer);
+  TfLiteStatus AddMean(const TfLiteRegistration& registration = Register_MEAN()) {
+    return AddBuiltin(BuiltinOperator_MEAN, registration, ParseReducer);
   }
 
   TfLiteStatus AddMinimum() {
@@ -439,9 +439,9 @@ class MicroMutableOpResolver : public MicroOpResolver {
                       ParseRelu6);
   }
 
-  TfLiteStatus AddReshape() {
-    return AddBuiltin(BuiltinOperator_RESHAPE,
-                      tflite::ops::micro::Register_RESHAPE(), ParseReshape);
+  TfLiteStatus AddReshape(
+      const TfLiteRegistration& registration = tflite::ops::micro::Register_RESHAPE()) {
+    return AddBuiltin(BuiltinOperator_RESHAPE, registration, ParseReshape);
   }
 
   TfLiteStatus AddResizeBilinear() {
@@ -523,9 +523,9 @@ class MicroMutableOpResolver : public MicroOpResolver {
                       tflite::ops::micro::Register_SQUARE(), ParseSquare);
   }
 
-  TfLiteStatus AddSquaredDifference() {
-    return AddBuiltin(BuiltinOperator_SQUARED_DIFFERENCE,
-                      tflite::Register_SQUARED_DIFFERENCE(),
+  TfLiteStatus AddSquaredDifference(
+      const TfLiteRegistration& registration = tflite::Register_SQUARED_DIFFERENCE()) {
+    return AddBuiltin(BuiltinOperator_SQUARED_DIFFERENCE, registration,
                       ParseSquaredDifference);
   }
 
@@ -535,8 +535,8 @@ class MicroMutableOpResolver : public MicroOpResolver {
                       ParseStridedSlice);
   }
 
-  TfLiteStatus AddSub() {
-    return AddBuiltin(BuiltinOperator_SUB, tflite::Register_SUB(), ParseSub);
+  TfLiteStatus AddSub(const TfLiteRegistration& registration = tflite::Register_SUB()) {
+    return AddBuiltin(BuiltinOperator_SUB, registration, ParseSub);
   }
 
 /*
@@ -560,9 +560,9 @@ class MicroMutableOpResolver : public MicroOpResolver {
                       tflite::Register_TRANSPOSE_CONV(), ParseTransposeConv);
   }
 
-  TfLiteStatus AddTranspose() {
-    return AddBuiltin(BuiltinOperator_TRANSPOSE, Register_TRANSPOSE(),
-                      ParseTranspose);
+  TfLiteStatus AddTranspose(
+      const TfLiteRegistration& registration = Register_TRANSPOSE()) {
+    return AddBuiltin(BuiltinOperator_TRANSPOSE, registration, ParseTranspose);
   }
 
   TfLiteStatus AddUnpack() {

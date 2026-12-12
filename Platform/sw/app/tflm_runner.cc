@@ -9,7 +9,38 @@
 #include "platform_config.h"
 #include "tensorflow/lite/micro/micro_interpreter.h"
 #include "tensorflow/lite/schema/schema_generated.h"
+#include "data_move_npu.h"
 #include "tflm_ops.h"
+
+// -DOP_PROFILE=1: per-op mcycle table after each Invoke (app/op_profiler.h).
+// -DOP_PROFILE_SAMPLE=<i>: with OP_PROFILE, run only sample i.
+// OP_PROFILE also runs the CAL micro-benchmarks first (project/cal_bench.h).
+#if defined(OP_PROFILE)
+#include "cal_bench.h"
+#include "op_profiler.h"
+#endif
+
+// -DMEM_CHECK=1: checksums of the code and the model at a few points
+// (MEMCHK lines), to compare with main.bin and find memory corruption.
+#if defined(MEM_CHECK)
+extern "C" char _stext, _etext;
+namespace {
+uint32_t mem_sum(const void* p, uint32_t bytes) {
+  const uint32_t* w = static_cast<const uint32_t*>(p);
+  uint32_t h = 0x811c9dc5u;
+  for (uint32_t i = 0; i < bytes / 4; ++i) h = ((h << 5) | (h >> 27)) ^ w[i];
+  return h;
+}
+void mem_check(const char* where) {
+  const uint32_t text = mem_sum(&_stext, (uint32_t)(&_etext - &_stext));
+  const uint32_t model = mem_sum(g_model, (uint32_t)g_model_len);
+  printf("MEMCHK,%s,text=%08x,model=%08x\n", where, (unsigned)text, (unsigned)model);
+}
+}  // namespace
+#define MEM_CHECK_AT(where) mem_check(where)
+#else
+#define MEM_CHECK_AT(where) ((void)0)
+#endif
 
 extern void reset_profile_state();
 extern void print_profile_summary();
@@ -37,6 +68,11 @@ void print_duration(uint64_t cycles) {
 
 void tflm_run_inference(void) {
   reset_profile_state();
+  MEM_CHECK_AT("start");
+#if defined(OP_PROFILE) && !defined(OP_PROFILE_NO_CAL)
+  cal_bench_run();   // -DOP_PROFILE_NO_CAL=1 skips it
+  MEM_CHECK_AT("after_cal");
+#endif
 
   printf("\n=== TFLM Functional Verification ===\n");
   printf("Model: %s (%d bytes)\n", MODEL_NAME, g_model_len);
@@ -52,10 +88,22 @@ void tflm_run_inference(void) {
 
   ProjectOpResolver resolver;
   tflm_register_project_ops(&resolver);
+  data_move_set_model(model);   // RESHAPE without a copy where the graph allows it
 
+#if defined(OP_PROFILE)
+  // Local, like the interpreter: the linker script does not KEEP .init_array,
+  // so a global with a vtable might never be constructed.
+  OpProfiler op_profiler;
+  tflite::MicroInterpreter interpreter(model, resolver, tensor_arena,
+                                       sizeof(tensor_arena), nullptr, &op_profiler);
+#else
   tflite::MicroInterpreter interpreter(model, resolver, tensor_arena,
                                        sizeof(tensor_arena));
-  if (interpreter.AllocateTensors() != kTfLiteOk) {
+#endif
+  MEM_CHECK_AT("before_alloc");
+  const TfLiteStatus alloc_status = interpreter.AllocateTensors();
+  MEM_CHECK_AT("after_alloc");
+  if (alloc_status != kTfLiteOk) {
     printf("AllocateTensors failed.\n");
     return;
   }
@@ -73,12 +121,18 @@ void tflm_run_inference(void) {
   uint64_t total_cycles = 0;
 
   for (size_t sample_index = 0; sample_index < sample_count; ++sample_index) {
+#if defined(OP_PROFILE) && defined(OP_PROFILE_SAMPLE)
+    if (sample_index != (size_t)(OP_PROFILE_SAMPLE)) continue;
+#endif
     printf("\n========== Running Test Case %u ==========\n", (unsigned)sample_index);
     
     model_io_prepare_input(input_0, sample_index);
     model_io_prepare_input(input_1, sample_index);
 
     printf("Running inference...\n");
+#if defined(OP_PROFILE)
+    op_profiler.Reset();
+#endif
     uint64_t start_cycles = perf_get_mcycle64();
     TfLiteStatus status = interpreter.Invoke();
     uint64_t cycles = perf_get_mcycle64() - start_cycles;
@@ -97,6 +151,9 @@ void tflm_run_inference(void) {
         
     model_io_verify_output(output, sample_index);
     print_duration(cycles);
+#if defined(OP_PROFILE)
+    op_profiler.Print(sample_index);
+#endif
   }
 
   print_profile_summary();

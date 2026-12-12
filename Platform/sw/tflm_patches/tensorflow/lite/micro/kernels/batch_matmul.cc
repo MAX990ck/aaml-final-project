@@ -27,6 +27,11 @@ limitations under the License.
 #include "tensorflow/lite/kernels/kernel_util.h"
 #include "tensorflow/lite/micro/kernels/kernel_util.h"
 #include "tensorflow/lite/micro/micro_log.h"
+#include "npu_final.h"   // final project NPU (Platform/sw/project)
+#include "layout_fuse.h"  // TRANSPOSE + RESHAPE after it folded into C
+#include "attn_fuse.h"    // attention on chip (from the QK BATCH_MATMUL)
+#include "graph_fuse.h"   // FuseSkip: AV computed by the attention on chip
+#include "fc_npu.h"       // FcPrefetchNext: the FC after AV
 
 namespace tflite {
 namespace {
@@ -290,6 +295,8 @@ void* BatchMatMulInit(TfLiteContext* context, const char* buffer,
 }
 
 TfLiteStatus BatchMatMulPrepare(TfLiteContext* context, TfLiteNode* node) {
+  static int prep_count = 0;
+  NPU_TRACE("PREP BMM %d\n", prep_count++);
   TF_LITE_ENSURE_EQ(context, NumInputs(node), 2);
   TF_LITE_ENSURE_EQ(context, NumOutputs(node), 1);
 
@@ -464,8 +471,95 @@ TfLiteStatus EvalInt16(TfLiteContext* context, const OpData& data,
 // RHS <..., C, B> X LHS <..., B, A>
 // where output is a C X A column-oriented, which is equivalent to
 // A X C row-oriented.
+// Final project NPU path: int8, no adj_x, the same batch dims on both sides
+// (BERT attention: [1, heads, M, K] x [1, heads, N, K] (adj_y) or
+// [1, heads, K, N]). Each batch is one NPU GEMM; a k-major rhs is read as it
+// is (no transpose). Bit-exact with EvalInt8 below: the NPU computes
+// sum_k (lhs + input_offset) * (rhs + weights_offset) and the same
+// MultiplyByQuantizedMultiplier. Returns false if the CPU must do it.
+// Returns 1 done, 0 not done (nothing written), -1 failed after writing the
+// fused layout (layout_fuse.h: the Invoke fails).
+int NpuBatchMatMul(TfLiteContext* context, const TfLiteNode* node, const OpData& op_data,
+                   const TfLiteEvalTensor* lhs, const TfLiteEvalTensor* rhs,
+                   TfLiteEvalTensor* output, bool adj_x, bool adj_y) {
+  if (lhs->type != kTfLiteInt8 || rhs->type != kTfLiteInt8 || output->type != kTfLiteInt8 ||
+      adj_x || op_data.quantization == nullptr) {
+    return false;
+  }
+  const RuntimeShape ls = tflite::micro::GetTensorShape(lhs);
+  const RuntimeShape rs = tflite::micro::GetTensorShape(rhs);
+  const int rank = ls.DimensionsCount();
+  if (rank < 2 || rs.DimensionsCount() != rank) return false;
+  int batches = 1;
+  for (int i = 0; i < rank - 2; ++i) {
+    if (ls.Dims(i) != rs.Dims(i)) return false;   // no broadcasting here
+    batches *= ls.Dims(i);
+  }
+  const int M = ls.Dims(rank - 2);
+  const int K = ls.Dims(rank - 1);
+  const int N = adj_y ? rs.Dims(rank - 2) : rs.Dims(rank - 1);
+  if ((adj_y ? rs.Dims(rank - 1) : rs.Dims(rank - 2)) != K) return false;
+  if (!npu::GemmSupported(M, K, N, true)) return false;
+
+  const QuantizationOpData& q = *op_data.quantization;
+  const int8_t* a = tflite::micro::GetTensorData<int8_t>(lhs);
+  const int8_t* b = tflite::micro::GetTensorData<int8_t>(rhs);
+  int8_t* c = tflite::micro::GetTensorData<int8_t>(output);
+  int ldc = N, head = M * N;
+  const bool fused = LayoutBmm(context, node, a, (uint32_t)(batches * M * K), b,
+                               (uint32_t)(batches * K * N), &c, &ldc, &head);
+  // coherence once for the whole op: the operands are activations
+  npu::CacheClean(a, (uint32_t)(batches * M * K));
+  npu::CacheClean(b, (uint32_t)(batches * K * N));
+  npu::CacheFlush(c, (uint32_t)(batches * M * N));   // same span in either layout
+  npu::GemmJob j;
+  j.lda = K;
+  j.b_kxn = !adj_y;
+  j.ldb = adj_y ? K : N;
+  j.bias = nullptr;
+  j.ldc = ldc;
+  j.M = M;
+  j.K = K;
+  j.N = N;
+  j.oa = -q.lhs_zero_point;   // EvalInt8: input_offset
+  j.ob = -q.rhs_zero_point;   // weights_offset
+  j.out_zp = q.output_zero_point;
+  j.act_min = q.output_activation_min;
+  j.act_max = q.output_activation_max;
+  j.mult = q.output_multiplier;
+  j.shift = q.output_shift;
+  j.coh_a = false;
+  j.coh_b = false;
+  j.coh_c = false;
+  // the heads as one tile stream (npu::GemmBatch): the next head's loads
+  // and compute overlap the previous drain
+  constexpr int kMaxHeads = 64;
+  static npu::GemmJob js[kMaxHeads];
+  FcPrefetchNext(context, node);   // the FC after it (AV: the output projection), during the last RUN
+  for (int h0 = 0; h0 < batches; h0 += kMaxHeads) {
+    const int nh = batches - h0 < kMaxHeads ? batches - h0 : kMaxHeads;
+    for (int k = 0; k < nh; ++k) {
+      const int h = h0 + k;
+      js[k] = j;
+      js[k].a = a + h * M * K;
+      js[k].b = b + h * K * N;
+      js[k].c = c + h * head;
+    }
+    if (!npu::GemmBatch(js, nh)) return fused ? -1 : 0;
+  }
+  if (fused) LayoutDone(node);
+  return 1;
+}
+
 TfLiteStatus BatchMatMulEval(TfLiteContext* context, TfLiteNode* node) {
+  if (FuseSkip(node)) return kTfLiteOk;          // computed by a fused kernel
+  const int att = AttnOnChip(context, node);   // QK .. AV of one attention on chip
+  if (att != 0) return att > 0 ? kTfLiteOk : kTfLiteError;
   EvalOpContext op_context(context, node);
+  const int npu_done = NpuBatchMatMul(context, node, *op_context.op_data, op_context.lhs,
+                                      op_context.rhs, op_context.output,
+                                      op_context.params->adj_x, op_context.params->adj_y);
+  if (npu_done != 0) return npu_done > 0 ? kTfLiteOk : kTfLiteError;
   OpData* op_data = op_context.op_data;
   const TfLiteEvalTensor* lhs = op_context.lhs;
   const TfLiteEvalTensor* rhs = op_context.rhs;
@@ -549,6 +643,57 @@ TfLiteStatus BatchMatMulEval(TfLiteContext* context, TfLiteNode* node) {
 }
 
 }  // namespace
+
+// The NPU job of a BATCH_MATMUL node as NpuBatchMatMul runs it (head 0;
+// head h at a + h * M * K, b + h * K * N, c + h * M * N), false when it is
+// not that form. For attn_fuse.cc.
+bool BatchMatMulNpuJob(TfLiteContext* context, TfLiteNode* node, npu::GemmJob* j, int* heads) {
+  EvalOpContext op_context(context, node);
+  const OpData& op_data = *op_context.op_data;
+  const TfLiteEvalTensor* lhs = op_context.lhs;
+  const TfLiteEvalTensor* rhs = op_context.rhs;
+  const TfLiteEvalTensor* output = op_context.output;
+  const bool adj_x = op_context.params->adj_x, adj_y = op_context.params->adj_y;
+  if (lhs->type != kTfLiteInt8 || rhs->type != kTfLiteInt8 || output->type != kTfLiteInt8 ||
+      adj_x || op_data.quantization == nullptr)
+    return false;
+  const RuntimeShape ls = tflite::micro::GetTensorShape(lhs);
+  const RuntimeShape rs = tflite::micro::GetTensorShape(rhs);
+  const int rank = ls.DimensionsCount();
+  if (rank < 2 || rs.DimensionsCount() != rank) return false;
+  int batches = 1;
+  for (int i = 0; i < rank - 2; ++i) {
+    if (ls.Dims(i) != rs.Dims(i)) return false;
+    batches *= ls.Dims(i);
+  }
+  const int M = ls.Dims(rank - 2);
+  const int K = ls.Dims(rank - 1);
+  const int N = adj_y ? rs.Dims(rank - 2) : rs.Dims(rank - 1);
+  if ((adj_y ? rs.Dims(rank - 1) : rs.Dims(rank - 2)) != K) return false;
+  if (!npu::GemmSupported(M, K, N, true)) return false;
+  const QuantizationOpData& q = *op_data.quantization;
+  j->a = tflite::micro::GetTensorData<int8_t>(lhs);
+  j->lda = K;
+  j->b = tflite::micro::GetTensorData<int8_t>(rhs);
+  j->b_kxn = !adj_y;
+  j->ldb = adj_y ? K : N;
+  j->bias = nullptr;
+  j->c = const_cast<int8_t*>(tflite::micro::GetTensorData<int8_t>(output));
+  j->ldc = N;
+  j->M = M;
+  j->K = K;
+  j->N = N;
+  j->oa = -q.lhs_zero_point;
+  j->ob = -q.rhs_zero_point;
+  j->out_zp = q.output_zero_point;
+  j->act_min = q.output_activation_min;
+  j->act_max = q.output_activation_max;
+  j->mult = q.output_multiplier;
+  j->shift = q.output_shift;
+  j->coh_a = j->coh_b = j->coh_c = false;
+  *heads = batches;
+  return true;
+}
 
 TfLiteRegistration Register_BATCH_MATMUL() {
   return tflite::micro::RegisterOp(BatchMatMulInit, BatchMatMulPrepare,

@@ -26,6 +26,7 @@ SECTIONS
         . = ALIGN(4);
         _srodata = .;
         *(.rodata .rodata.*)
+        *(.srodata .srodata.*)
         _erodata = .;
     } > DDR3_RAM
 
@@ -33,6 +34,8 @@ SECTIONS
         . = ALIGN(4);
         _sdata = .;
         *(.data .data.*)
+        *(.sdata .sdata.*)
+        *(.gcc_except_table .gcc_except_table.*)
         _edata = .;
     } > DDR3_RAM
 
@@ -40,6 +43,10 @@ SECTIONS
         . = ALIGN(4);
         _bss_start = .;
         __bss_start = .;
+        /* small data too: the compiler puts small globals and static-local
+           guards in .sbss, and crt0 zeroes only __bss_start .. __bss_end */
+        *(.sbss .sbss.*)
+        *(.scommon)
         *(.bss .bss.*)
         *(COMMON)
         . = ALIGN(4);

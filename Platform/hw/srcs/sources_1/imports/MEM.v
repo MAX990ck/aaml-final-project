@@ -78,6 +78,7 @@ module MEM
     // slot is needed for this specific case the way an independent non-mem
     // instruction needs one.
     ,output          mem_confirmed_hit_o
+    ,output          mem_fast_dispatch_o  // mem_confirmed_hit_o without the D-cache hit
 
     // ---- dcache_pro.v -----------------------------------------------------
     ,output  [31:0]  dcache_daddr_o
@@ -93,6 +94,11 @@ module MEM
     ,input   [31:0]  dcache_resp_data_i
     ,input           dcache_resp_valid_i
     ,input           dcache_hit_i
+    // the NPU coherence port's line address (dcache_coh_port): it drives the
+    // D-cache only while MEM is idle (no fast-path access), so it is muxed on
+    // the slow side here, off the fast path's address -> tag lookup
+    ,input           coh_sel_i
+    ,input   [31:0]  coh_addr_i
 
     // ---- uncached path (AXI-Lite bridge) ----------------------------------
     ,output  [31:0]  cdma_addr_o
@@ -181,6 +187,7 @@ wire [31:0] lsu_writeback_value, mmu_dcache_addr, mmu_dcache_data;
 wire        lsu_writeback_valid;
 wire [ 3:0] mmu_dcache_mask;
 wire        mmu_dcache_rd, mmu_dcache_wr;
+wire        mmu_dcache_busy;            // the MMU's D-cache request is on (FSM_MEM)
 
 // dispatch_is_fast gates lsu.v's opcode_valid_i so it does not also process an
 // access the fast path has already claimed.
@@ -217,6 +224,7 @@ mmu u_mmu (
     .dcache_mask_o       (mmu_dcache_mask), .dcache_flush_o      (dcache_flush_o),
     .dcache_invalidate_o (dcache_invalidate_o), .dcache_writeback_o  (dcache_writeback_o),
     .dcache_zero_o       (), .cdma_data_i         (cdma_data_i),
+    .dcache_busy_o       (mmu_dcache_busy),
     .cdma_valid_i        (cdma_valid_i), .cdma_wr_o           (cdma_wr_o), .cdma_rd_o           (cdma_rd_o),
     .icache_invalidate_o ()
 );
@@ -257,6 +265,8 @@ end
 // held version does exactly this and loses a third back-to-back load's
 // result; the single-cycle pulse throttles to one admission per handoff.
 assign mem_confirmed_hit_o = dispatch_is_fast & dcache_hit_i;
+// its two halves, for PipelineCtrl's req_inst_o (the hit enters its last LUT)
+assign mem_fast_dispatch_o = dispatch_is_fast;
 
 // ---- request-side mux: fast path drives dcache_pro.v, holding the address
 // for the whole in-flight window (needed for a HIT specifically: dcache_pro's
@@ -267,7 +277,14 @@ assign mem_confirmed_hit_o = dispatch_is_fast & dcache_hit_i;
 // EX_MEM_Reg for the whole window, so no separate latch is needed here the
 // way the old mem_fast_addr_p/mem_fast_mask_p family required.
 wire mem_fast_hold = dispatch_is_fast | mem_fast_active;
-assign dcache_daddr_o  = mem_fast_hold ? reg_mem_addr_i    : mmu_dcache_addr;
+// The address from registers only (the tag lookup is the start of the CPU's
+// longest path): the MMU's while it has a D-cache request on (FSM_MEM; all
+// its requests -- slow loads / stores, CMOs -- are made there), the coherence
+// port's while it drives (MEM idle), else EX_MEM's (the fast path: its
+// dispatch cycle and its miss). Every cycle with a request gets the same
+// address as through mem_fast_hold.
+assign dcache_daddr_o  = mmu_dcache_busy ? mmu_dcache_addr  :
+                         coh_sel_i       ? coh_addr_i       : reg_mem_addr_i;
 assign dcache_data_o   = mem_fast_hold ? reg_mem_data_wr_i : mmu_dcache_data;
 assign dcache_mask_o   = mem_fast_hold ? reg_mem_mask_i    : mmu_dcache_mask;
 assign dcache_req_rd_o = dispatch_is_fast ? reg_mem_rd_i   : mmu_dcache_rd;

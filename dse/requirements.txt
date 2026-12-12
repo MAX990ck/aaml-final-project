@@ -1,0 +1,6 @@
+# dse/ Python dependencies (Python >= 3.10)
+# tflite_parser/ itself needs only the standard library.
+numpy>=1.26          # analytical model / DSE math
+pandas>=2.0          # per-layer tables, CSV output
+matplotlib>=3.8      # roofline and DSE plots
+tflite>=2.18         # optional: cross-check the built-in flatbuffer parser

@@ -60,7 +60,15 @@ module CPU(
     output        npu_start,
     input         npu_done,
     output [3:0]  npu_funct3,
-    output [31:0] npu_funct7
+    output [31:0] npu_funct7,
+
+    //---------------------------------------------------
+    // NPU coherence port (Lab 5): D-cache line clean / flush
+    //---------------------------------------------------
+    input         npu_coh_req_valid,
+    input         npu_coh_req_flush,
+    input  [31:0] npu_coh_req_addr,
+    output        npu_coh_req_ack
 );
 
     wire        cpu_req_inst;
@@ -172,7 +180,12 @@ module CPU(
         .NPU_start        (npu_start),
         .NPU_done         (npu_done),
         .funct3_o         (npu_funct3),
-        .funct7_o         (npu_funct7)
+        .funct7_o         (npu_funct7),
+
+        .npu_coh_req_valid(npu_coh_req_valid),
+        .npu_coh_req_flush(npu_coh_req_flush),
+        .npu_coh_req_addr (npu_coh_req_addr),
+        .npu_coh_req_ack  (npu_coh_req_ack)
     );
 
     assign ibus_req_rm = fe_req_rm & ~cpu_ifetch_hold;

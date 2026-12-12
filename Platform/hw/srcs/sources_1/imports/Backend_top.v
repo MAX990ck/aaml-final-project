@@ -63,7 +63,13 @@ module Backend_top (
     output NPU_start, 
 	input NPU_done, 
 	output [ 3:0] funct3_o, 
-	output [31:0] funct7_o
+	output [31:0] funct7_o,
+
+    // NPU coherence port (Lab 5): one D-cache line clean / flush per request
+    input         npu_coh_req_valid,
+    input         npu_coh_req_flush,
+    input  [31:0] npu_coh_req_addr,
+    output        npu_coh_req_ack
 );
 
 wire EX_done, EX_pc_valid_out, EX_is_br_out, EX_is_j_out, br_taken, EX_fetch_invalid_out;
@@ -165,9 +171,12 @@ wire EX_has_result = EX_done && EX_pc_valid_out && EX_is_impl_out;
 // All flow control lives in PipelineCtrl; these are the raw conditions it
 // works from, and the enables/clears it hands back.
 wire pc_en, ID_en, ID_clear, EX_en, EX_clear, MEM_en, MEM_clear, WB_en, WB_clear;
-wire ras_clear;
+wire ras_clear, ras_clear_nf;
+wire ras_predict_nf;
 
-assign redirect_valid_o = redirect_flush | ras_predict_valid;
+// redirect_flush | ras_predict_valid, with the flush kept out of the RAS's
+// cone (ras_predict_valid is 0 whenever redirect_flush is 1)
+assign redirect_valid_o = redirect_flush | ras_predict_nf;
 assign redirect_pc_o    = redirect_flush
     ? (control_mispredict ? control_next_pc : EX_pc_p4_out)
     : ras_predict_pc;
@@ -196,6 +205,9 @@ assign resolve_taken_o     = control_taken;
 assign resolve_pc_o        = EX_pc_out;
 assign resolve_target_o    = control_target;
 
+wire        mem_fast_dispatch;       // MEM: a fast-path dispatch this cycle
+wire        dcache_hit_o;            // dcache_pro: the tag compare hits
+
 PipelineCtrl m_PipelineCtrl(
     .redirect_flush (redirect_flush), .inst_rdy_i     (inst_rdy_i),
     .EX_done        (EX_done), .EX_has_result  (EX_has_result),
@@ -203,6 +215,7 @@ PipelineCtrl m_PipelineCtrl(
     .mem_writeback_valid_i (mem_writeback_valid),
     .buffer_valid_i (buffer_pending_now_or_soon), .ID_is_mem_op_i (ID_is_mem_op),
     .mem_confirmed_hit_i (mem_confirmed_hit),
+    .mem_fast_dispatch_i (mem_fast_dispatch), .dcache_hit_i (dcache_hit_o),
     .ID_load_use_hazard_i (ID_reads_pending_load),
     .ras_redirect_valid_i (ras_predict_valid),
 
@@ -212,7 +225,7 @@ PipelineCtrl m_PipelineCtrl(
     .EX_en      (EX_en),  .EX_clear  (EX_clear),
     .MEM_en     (MEM_en), .MEM_clear (MEM_clear),
     .WB_en      (WB_en),  .WB_clear  (WB_clear),
-    .ras_clear_o (ras_clear)
+    .ras_clear_o (ras_clear), .ras_clear_nf_o (ras_clear_nf)
 );
 
 wire        ID_pc_valid_out;
@@ -252,7 +265,8 @@ RAS m_RAS(
     .id_valid   (ID_pc_valid_out), .id_inst    (ID_inst_out),
     .id_rd      (decode_rd), .id_rs1     (decode_rs1),
     .id_pc_p4   (ID_pc_p4_out),
-    .predict_valid_o (ras_predict_valid), .predict_pc_o    (ras_predict_pc)
+    .predict_valid_o (ras_predict_valid), .predict_pc_o    (ras_predict_pc),
+    .clear_nf        (ras_clear_nf), .predict_nf_o    (ras_predict_nf)
 );
 
 // Prediction metadata follows the same enables and clears as the instruction
@@ -607,10 +621,12 @@ wire        mem_busy;
 wire        mem_confirmed_hit;
 wire [31:0] dcache_in_value_i;
 wire        dcache_in_valid_i;
-wire        dcache_hit_o;
 
 wire [31:0] cdma_addr, cdma_wdata, cdma_data_i;
 wire        cdma_valid_i, cdma_rd_o, cdma_wr_o;
+
+wire        coh_sel;                 // the NPU coherence port drives the D-cache
+wire [31:0] coh_addr;
 
 MEM m_MEM (
     .clk_i (clk), .rst_i (rst_n),
@@ -627,7 +643,7 @@ MEM m_MEM (
     .mem_hit_o             (mem_hit),
 
     .mem_busy_o          (mem_busy),
-    .mem_confirmed_hit_o (mem_confirmed_hit),
+    .mem_confirmed_hit_o (mem_confirmed_hit), .mem_fast_dispatch_o (mem_fast_dispatch),
 
     .dcache_daddr_o      (mem_dcache_daddr), .dcache_data_o       (mem_dcache_data),
     .dcache_mask_o       (mem_dcache_mask), .dcache_req_rd_o     (mem_dcache_req_rd),
@@ -636,6 +652,7 @@ MEM m_MEM (
     .dcache_clean_all_o  (mem_dcache_clean_all), .dcache_clean_done_i (dcache_clean_done),
     .dcache_resp_data_i  (dcache_in_value_i), .dcache_resp_valid_i (dcache_in_valid_i),
     .dcache_hit_i        (dcache_hit_o),
+    .coh_sel_i           (coh_sel), .coh_addr_i          (coh_addr),
 
     .cdma_addr_o (cdma_addr), .cdma_data_o  (cdma_wdata),
     .cdma_rd_o   (cdma_rd_o), .cdma_wr_o    (cdma_wr_o),
@@ -683,13 +700,54 @@ wire [4:0]  wb_rd         = MEM_rd;
 wire        wb_reg_wr_en  = mem_writeback_valid ? MEM_mem_rd_en : MEM_reg_wr_en;
 wire [31:0] wb_result     = mem_writeback_valid ? mem_writeback_value : MEM_result;
 
+// ---- Lab 5 hardware coherence: NPU line requests to the D-cache ----
+// The port takes the D-cache only while MEM is idle (see dcache_coh_port.v);
+// the CPU is then stalled on the NPU instruction in EX, so MEM's own
+// request inputs are all low for the whole walk.
+wire        coh_flush, coh_writeback, dcache_ready;
+wire        coh_walk, coh_walk_flush, dcache_walk_done;
+wire [26:0] coh_walk_lo, coh_walk_hi;
+
+dcache_coh_port m_dcache_coh (
+    .clk          (clk),
+    .rst_n        (rst_n),
+    .req_valid    (npu_coh_req_valid),
+    .req_flush    (npu_coh_req_flush),
+    .req_addr     (npu_coh_req_addr),
+    .ack          (npu_coh_req_ack),
+    .mem_idle     (~mem_busy & ~mem_req),
+    .dcache_ready (dcache_ready),
+    .dcache_vld   (dcache_in_valid_i),
+    .dcache_walk_done (dcache_walk_done),
+    .sel          (coh_sel),
+    .dc_addr      (coh_addr),
+    .dc_flush     (coh_flush),
+    .dc_writeback (coh_writeback),
+    .dc_walk      (coh_walk),
+    .dc_walk_flush(coh_walk_flush),
+    .dc_walk_lo   (coh_walk_lo),
+    .dc_walk_hi   (coh_walk_hi)
+);
+
+// the coherence port's address is muxed inside MEM (on the slow side: it
+// only drives while MEM is idle, so the fast path's address is not delayed)
+wire [31:0] dcache_daddr_mux     = mem_dcache_daddr;
+wire        dcache_req_rd_mux    = ~coh_sel & mem_dcache_req_rd;
+wire        dcache_req_wr_mux    = ~coh_sel & mem_dcache_req_wr;
+wire        dcache_flush_mux     = coh_sel ? coh_flush     : mem_dcache_flush;
+wire        dcache_writeback_mux = coh_sel ? coh_writeback : mem_dcache_writeback;
+wire        dcache_inval_mux     = ~coh_sel & mem_dcache_invalidate;
+wire        dcache_clean_all_mux = ~coh_sel & mem_dcache_clean_all;
+
 dcache_pro m_dcache (
-    .clk               (clk), .rst_n             (rst_n), .cpu_daddr_i       (mem_dcache_daddr),
-    .cpu_data_i        (mem_dcache_data), .mask_i            (mem_dcache_mask), .cpu_req_wr        (mem_dcache_req_wr),
-    .cpu_req_rd        (mem_dcache_req_rd), .cpu_data_o        (dcache_in_value_i), .dcache_rdy_o      (),
-    .dcache_data_vld_o (dcache_in_valid_i), .d_exception       (), .hit_o             (dcache_hit_o), .invalidate_i      (mem_dcache_invalidate),
-    .flush_i           (mem_dcache_flush), .writeback_i       (mem_dcache_writeback), .mem_addr          (dbus_rm_addr),
-    .clean_all_i       (mem_dcache_clean_all), .clean_done_o      (dcache_clean_done),
+    .clk               (clk), .rst_n             (rst_n), .cpu_daddr_i       (dcache_daddr_mux),
+    .cpu_data_i        (mem_dcache_data), .mask_i            (mem_dcache_mask), .cpu_req_wr        (dcache_req_wr_mux),
+    .cpu_req_rd        (dcache_req_rd_mux), .cpu_data_o        (dcache_in_value_i), .dcache_rdy_o      (dcache_ready),
+    .dcache_data_vld_o (dcache_in_valid_i), .d_exception       (), .hit_o             (dcache_hit_o), .invalidate_i      (dcache_inval_mux),
+    .flush_i           (dcache_flush_mux), .writeback_i       (dcache_writeback_mux), .mem_addr          (dbus_rm_addr),
+    .clean_all_i       (dcache_clean_all_mux), .clean_done_o      (dcache_clean_done),
+    .walk_i            (coh_walk), .walk_flush_i      (coh_walk_flush), .walk_lo_i         (coh_walk_lo),
+    .walk_hi_i         (coh_walk_hi), .walk_done_o       (dcache_walk_done),
     .rm_rdy            (dbus_rm_rdy), .rm_data           (dbus_rm_data), .rm_success        (dbus_rm_success),
     .rm_complete       (dbus_rm_complete), .rm_vld            (dbus_rm_vld), .wm_rdy            (dbus_wm_rdy),
     .wm_data           (dbus_wm_data), .wm_vld            (dbus_wm_vld), .wm_success        (dbus_wm_success),

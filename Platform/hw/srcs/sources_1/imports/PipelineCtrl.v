@@ -73,6 +73,10 @@ module PipelineCtrl(
     // no separate buffer slot needed. A miss (unknown duration) or a
     // slow-path op never sets this, so they still fully serialize.
     input  wire mem_confirmed_hit_i,
+    // mem_confirmed_hit_i = mem_fast_dispatch_i & dcache_hit_i, apart: the
+    // hit (the end of the D-cache tag compare) enters req_inst_o's last LUT
+    input  wire mem_fast_dispatch_i,
+    input  wire dcache_hit_i,
 
     // Whether the candidate in ID reads the pending load's own destination
     // register (a genuine load-use hazard): letting it into EX now would read
@@ -107,7 +111,10 @@ module PipelineCtrl(
     output wire WB_clear,
 
     // RAS-only clear -- see the ras_clear assign below.
-    output wire ras_clear_o
+    output wire ras_clear_o,
+    // ras_clear_o without its redirect_flush term (redirect_valid_o's RAS
+    // half: a flush already redirects, so it need not pass through the RAS)
+    output wire ras_clear_nf_o
 );
 
 // EX's own stall: purely "has EX finished the instruction it is holding",
@@ -167,8 +174,8 @@ assign EX_clear = redirect_flush |
 // bit. Dropping it removes that entire dcache-tag-compare depth from RAS's
 // clear/predict_valid_o/redirect_valid_o cone, which otherwise lands
 // directly on the frontend instruction buffer's wide CE fanout.
-assign ras_clear_o = redirect_flush |
-    (mem_busy_i & (buffer_valid_i | ID_is_mem_op_i | ID_load_use_hazard_i));
+assign ras_clear_nf_o = mem_busy_i & (buffer_valid_i | ID_is_mem_op_i | ID_load_use_hazard_i);
+assign ras_clear_o    = redirect_flush | ras_clear_nf_o;
 
 // ID_en must also assert on a flush for the usual reason: PipelineRegister's
 // clear is subordinate to en, so without this a wrong-path instruction
@@ -223,6 +230,13 @@ assign WB_clear = 1'b0;
 // squashes it from ever becoming a real instruction, and the frontend's
 // own ibuf_flush_o (driven by the same redirect_valid_o that carries this
 // RAS pulse) discards the rest of the buffer's wrong-path contents anyway.
-assign req_inst_o = inst_rdy_i & ID_en & ~redirect_flush;
+// = inst_rdy_i & ~admit_stall & ~redirect_flush (ID_en with no flush),
+// written so the late inputs (the D-cache hit, the redirect) come last:
+// admit_stall = X | (Y & ~(fast & hit)), X and Y from early signals
+wire admit_x    = EX_own_stall | (mem_busy_i & (buffer_valid_i | ID_load_use_hazard_i));
+wire admit_y    = mem_busy_i & ID_is_mem_op_i;
+wire req_early  = inst_rdy_i & ~admit_x;
+assign req_inst_o = req_early & ~redirect_flush &
+                    (~admit_y | (mem_fast_dispatch_i & dcache_hit_i));
 
 endmodule

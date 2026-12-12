@@ -30,6 +30,9 @@ module mmu_cache_ctrl (
     // cdma
     ,output mmu_dma_rd_o
     ,output mmu_dma_wr_o
+    // the D-cache request of this controller is on or being served (every
+    // one of its D-cache requests is made in FSM_MEM, from registers)
+    ,output mmu_dcache_busy_o
 );
 
 localparam FSM_W = 2;
@@ -90,6 +93,7 @@ assign mmu_dcache_wr_o = (fsm_d_state == FSM_MEM) && (fsm_d_state_pre == FSM_IDL
 assign mmu_dma_rd_o = (fsm_d_state == FSM_MEM) && (fsm_d_state_pre == FSM_IDLE) && dcache_rd_r && ~cachable_r;
 assign mmu_dma_wr_o = (fsm_d_state == FSM_MEM) && (fsm_d_state_pre == FSM_IDLE) && dcache_wr_r && ~cachable_r;
 assign dcache_valid_o = (fsm_d_state == FSM_WB);
+assign mmu_dcache_busy_o = (fsm_d_state == FSM_MEM);
 
 always @(posedge clk_i or negedge rst_i)begin
     if(~rst_i)begin
