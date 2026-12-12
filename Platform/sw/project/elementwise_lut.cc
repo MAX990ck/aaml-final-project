@@ -741,7 +741,11 @@ const int32_t* MeanThresholds(TfLiteContext* context, int C, float scale, float 
     if (memcmp(&g_mean_thr[i].key, &key, sizeof(key)) == 0) return g_mean_thr[i].thr;
   }
   if (g_mean_thr_n == kMeanThrCache) return nullptr;
-  int32_t* thr = static_cast<int32_t*>(context->AllocatePersistentBuffer(context, 255 * sizeof(int32_t)));
+  // on the heap, like g_cache: the cache outlives the interpreter, and a
+  // second one (another 't') reuses the arena, so an arena buffer here
+  // would be another tensor's memory by then
+  (void)context;
+  int32_t* thr = static_cast<int32_t*>(malloc(255 * sizeof(int32_t)));
   if (thr == nullptr) return nullptr;
   const int32_t lo = -128 * C, hi = 127 * C;
   int32_t a = lo;  // thresholds are non-decreasing: search above the last one
