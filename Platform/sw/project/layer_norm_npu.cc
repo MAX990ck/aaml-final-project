@@ -39,9 +39,16 @@
 #ifndef LN_BPREFETCH
 #define LN_BPREFETCH 0   // the next FC's first B tile during the LN's last step
 #endif
+#ifndef LN_RES3
+#define LN_RES3 1        // residual RunPiped: next chunk's b whole at the last step
+#endif                   // (3 loads); 0: a and b in halves at steps 0, 2, 4, 5
+#ifndef LN_PREPLAN
+#define LN_PREPLAN 1     // RunPiped's calls made in Prepare (LnProg), Eval replays
+#endif                   // them; 0: RunPiped works them out at every Eval
 #include "layer_norm_npu.h"
 
 #include <malloc.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "data_move_npu.h"
@@ -57,6 +64,24 @@
 namespace {
 
 constexpr int kSteps = 10;
+// A RunPiped command program, made in Prepare: the npu:: calls RunPiped
+// would make, in order, with the tensors' pointers as offsets (the arena
+// sets the data pointers after Prepare). The Eval only replays it.
+enum { kPAbs = 0, kPa, kPb, kPGamma, kPBeta, kPY, kPtrs };   // pointer of a call
+enum { kOpLoadA = 0, kOpTable, kOpThr, kOpRowThr, kOpEw, kOpEwToA };
+struct LnOp {
+  uint8_t kind, sel;
+  uint8_t chk;              // before it: 1 return 0 if a command failed;
+                            // 2 the same, then y is being written
+  const void* abs;          // kPAbs: the pointer (an ARITH block, thresholds)
+  int32_t off;              // else: byte offset from the tensor sel
+  uint32_t v[10];           // the call's other arguments
+};
+struct LnProg {
+  int n;
+  LnOp* op;                 // null: none (RunPiped)
+};
+
 // pattern tensors
 enum { kX = 0, kM, kD, kV, kV2, kR, kG, kP, kQ, kS, kY, kEps, kGamma, kBeta, kTensors };
 // A buffer places
@@ -90,6 +115,7 @@ struct Plan {
   int32_t* blk5;                // step 5's ARITH block over v
   EwNodeInfo ew5v;
   bool piped;                   // onchip and every step an ARITH block: RunPiped
+  LnProg prog[2];               // its program, chunks upward / downward (LN_PREPLAN)
 };
 
 constexpr int kMaxPlans = 32;
@@ -305,6 +331,11 @@ void FreeOnChip(Plan* p) {
   free(p->thr2);
   free(p->blk5);
   p->thr0 = p->thr2 = p->blk5 = nullptr;
+  for (LnProg& g : p->prog) {
+    free(g.op);
+    g.op = nullptr;
+    g.n = 0;
+  }
   p->onchip = false;
   p->piped = false;
 }
@@ -418,9 +449,19 @@ int RunPiped(const Plan& p, const int8_t* ia, const int8_t* ib, const int8_t* ga
   auto info = [&](int k) -> const EwNodeInfo& {
     return k < 0 ? p.ew_add : k == 5 ? p.ew5v : p.ew[k];
   };
-  // the next chunk's input in halves, at these steps (long ones)
-  const int ld_at_res[4] = {0, 2, 4, 5}, ld_at[2] = {1, 3};
-  const int nld = p.res ? 4 : 2;
+  // the next chunk's input, at these steps (long ones). Residual, LN_RES3:
+  // a in halves at the ADD and the SQD, b whole at the last step (its
+  // write to y runs on the write channel while b reads), so steps 4, 5
+  // prefetch their next table instead (RTL replay: -6%)
+#if LN_RES3
+  const int ld_at_res[3] = {0, 2, nst - 1};     // nst - 1: k == 9
+  const int nres = 3;
+#else
+  const int ld_at_res[4] = {0, 2, 4, 5};
+  const int nres = 4;
+#endif
+  const int ld_at[2] = {1, 3};
+  const int nld = p.res ? nres : 2;
   const int* at = p.res ? ld_at_res : ld_at;
 
   const int T = nch * nst;
@@ -436,13 +477,15 @@ int RunPiped(const Plan& p, const int8_t* ia, const int8_t* ib, const int8_t* ga
     *r0 = ci * rc;
     *rt = (R - *r0 < rc) ? R - *r0 : rc;
   };
-  // load j of chunk c (async unless first): half h of input a (j / 2) or b
+  // load j of chunk c (async unless first): half h of input a (j / 2) or b;
+  // LN_RES3: j = 0, 1 the halves of a, j = 2 all of b
   auto load = [&](int c, int j, uint32_t flags) -> uint32_t {
     int r0, rt;
     rows(c, &r0, &rt);
     const int half = (rt + 1) / 2;
     const int h = p.res ? j % 2 : j, src = p.res ? j / 2 : 0;
-    const int h0 = h ? half : 0, hn = h ? rt - half : half;
+    int h0 = h ? half : 0, hn = h ? rt - half : half;
+    if (LN_RES3 && src) h0 = 0, hn = rt;
     if (hn < 1) return 0;
     const int8_t* in = src ? ib : ia;
     const int dst = (src ? b2 : b1)[c & 1] + h0 * cb;
@@ -502,6 +545,192 @@ int RunPiped(const Plan& p, const int8_t* ia, const int8_t* ib, const int8_t* ga
   return 1;
 }
 
+// RunPiped's calls as a program (LnProg; the same steps, loads and tables in
+// the same order, so the NPU sees the same commands). False: none (RunPiped
+// returns 0 there too).
+bool BuildProg(const Plan& p, bool down, LnProg* g) {
+  g->n = 0;
+  g->op = nullptr;
+  const int R = p.R, C = p.C, cb = (C + 15) / 16;
+  const int rmax = (NPU_A_WORDS - 2 * cb) / (4 * cb + 2);
+  if (rmax < 1) return false;
+  const int nch = (R + rmax - 1) / rmax;
+  const int rc = (R + nch - 1) / nch;
+  const int b1[2] = {0, 2 * rc * cb}, b2[2] = {rc * cb, 3 * rc * cb};
+  const int bm = 4 * rc * cb, br = bm + rc, bg = br + rc, bb = bg + cb;
+  auto base = [&](int place, int par) {
+    switch (place) {
+      case kR1: return b1[par];
+      case kR2: return b2[par];
+      case kMRow: return bm;
+      case kRRow: return br;
+      case kGCol: return bg;
+      default: return bb;
+    }
+  };
+  constexpr int kThr0 = 100, kThr2 = 102;
+  int seq[10], nst = 0;
+  if (p.res) seq[nst++] = -1;
+  for (int k : {kThr0, 1, kThr2, 5, 6, 7, 8, 9}) seq[nst++] = k;
+  auto info = [&](int k) -> const EwNodeInfo& {
+    return k < 0 ? p.ew_add : k == 5 ? p.ew5v : p.ew[k];
+  };
+#if LN_RES3
+  const int ld_at_res[3] = {0, 2, nst - 1};
+  const int nres = 3;
+#else
+  const int ld_at_res[4] = {0, 2, 4, 5};
+  const int nres = 4;
+#endif
+  const int ld_at[2] = {1, 3};
+  const int nld = p.res ? nres : 2;
+  const int* at = p.res ? ld_at_res : ld_at;
+  const int T = nch * nst;
+
+  LnOp* op = static_cast<LnOp*>(malloc(sizeof(LnOp) * (3 * T + nld + 4)));
+  if (op == nullptr) return false;
+  memset(op, 0, sizeof(LnOp) * (3 * T + nld + 4));
+  int n = 0;
+  uint8_t chk = 0;
+  auto put = [&](int kind, int sel, const void* abs, int32_t off) -> uint32_t* {
+    LnOp& o = op[n++];
+    o.kind = (uint8_t)kind;
+    o.sel = (uint8_t)sel;
+    o.chk = chk;
+    chk = 0;
+    o.abs = abs;
+    o.off = off;
+    return o.v;
+  };
+  auto table = [&](int i) {
+    const int k = seq[i % nst];
+    const uint32_t f = NPU_A_ASYNC | NPU_A_TSET(i & 1);
+    if (k == kThr0 || k == kThr2) {
+      put(kOpThr, kPAbs, k == kThr0 ? p.thr0 : p.thr2, 0)[0] = f;
+    } else {
+      put(kOpTable, kPAbs, info(k).arith, 0)[0] = f;
+    }
+  };
+  auto rows = [&](int c, int* r0, int* rt) {
+    const int ci = down ? nch - 1 - c : c;
+    *r0 = ci * rc;
+    *rt = (R - *r0 < rc) ? R - *r0 : rc;
+  };
+  auto load_a = [&](int sel, int32_t off, int rws, int len, int dst, uint32_t flags) {
+    uint32_t* v = put(kOpLoadA, sel, nullptr, off);
+    v[0] = (uint32_t)rws;
+    v[1] = (uint32_t)len;
+    v[2] = (uint32_t)dst;
+    v[3] = flags;
+  };
+  auto load = [&](int c, int j, uint32_t flags) {
+    int r0, rt;
+    rows(c, &r0, &rt);
+    const int half = (rt + 1) / 2;
+    const int h = p.res ? j % 2 : j, src = p.res ? j / 2 : 0;
+    int h0 = h ? half : 0, hn = h ? rt - half : half;
+    if (LN_RES3 && src) h0 = 0, hn = rt;
+    if (hn < 1) return;
+    load_a(src ? kPb : kPa, (r0 + h0) * C, hn, C, (src ? b2 : b1)[c & 1] + h0 * cb, flags);
+  };
+
+  load_a(kPGamma, 0, 1, C, bg, 0);
+  load_a(kPBeta, 0, 1, C, bb, 0);
+  for (int j = 0; j < nld; ++j) load(0, j, 0);
+  chk = 1;
+  table(0);
+  int tnext = 1;
+  for (int i = 0; i < T; ++i) {
+    const int c = i / nst, st = i % nst, par = c & 1, k = seq[st];
+    const uint32_t ew = NPU_EW_BESIDE | NPU_EW_TSET(i & 1);
+    int r0, rt;
+    rows(c, &r0, &rt);
+    if (tnext <= i) { table(i); tnext = i + 1; }
+    int d = -1;
+    for (int j = 0; j < nld; ++j)
+      if (at[j] == st) d = j;
+    if (d >= 0 && c + 1 < nch) {
+      load(c + 1, d, NPU_A_ASYNC);
+    } else if (tnext == i + 1 && i + 1 < T) {
+      table(i + 1);
+      tnext = i + 2;
+    }
+    if (k == kThr0 || k == kThr2) {
+      uint32_t* v = put(kOpRowThr, kPAbs, nullptr, 0);
+      v[0] = (uint32_t)rt;
+      v[1] = (uint32_t)C;
+      v[2] = (uint32_t)(k == kThr0 ? b1[par] : b2[par]);
+      v[3] = (uint32_t)(k == kThr0 ? bm : br);
+      v[4] = ew;
+    } else {
+      const EwNodeInfo& e = info(k);
+      const TfLiteNode* nd = k < 0 ? p.add : p.node[k];
+      const int in1 = nd->inputs->data[0], in2 = nd->inputs->data[1];
+      const int xt = e.swap ? in2 : in1, yt = e.swap ? in1 : in2;
+      const int xp = Place(p, xt), yp = Place(p, yt);
+      if (k == 9) chk = 2;
+      uint32_t* v = put(k == 9 ? kOpEw : kOpEwToA, k == 9 ? kPY : kPAbs, nullptr,
+                        k == 9 ? r0 * C : 0);
+      v[0] = (uint32_t)e.arith_mode;
+      v[1] = (uint32_t)rt;
+      v[2] = (uint32_t)C;
+      v[3] = (uint32_t)base(xp, par);
+      v[4] = Step(PlaceMode(xp), cb);
+      v[5] = (uint32_t)base(yp, par);
+      v[6] = Step(PlaceMode(yp), cb);
+      if (k == 9) {
+        v[7] = ew;
+      } else {
+        v[7] = (uint32_t)base(k < 0 ? kR1 : kStepPlace[k], par);
+        v[8] = (uint32_t)cb;
+        v[9] = ew;
+      }
+    }
+  }
+  g->op = op;
+  g->n = n;
+  return true;
+}
+
+// Replays a program (BuildProg); returns as RunPiped.
+int RunProg(const LnProg& g, const int8_t* ia, const int8_t* ib, const int8_t* gamma,
+            const int8_t* beta, int8_t* y) {
+  const int8_t* const ptr[kPtrs] = {nullptr, ia, ib, gamma, beta, y};
+  uint32_t r = 0;
+  bool wrote = false;
+  for (const LnOp *o = g.op, *e = g.op + g.n; o != e; ++o) {
+    if (o->chk != 0) {
+      if (r != 0) return wrote ? -1 : 0;
+      if (o->chk == 2) wrote = true;
+    }
+    const uint32_t* v = o->v;
+    switch (o->kind) {
+      case kOpLoadA:
+        r |= npu::LoadA(ptr[o->sel] + o->off, (int)v[0], (int)v[1], 0, (int)v[2], v[3]);
+        break;
+      case kOpTable:
+        r |= npu::LoadTable(o->abs, 3, 1024, v[0]);
+        break;
+      case kOpThr:
+        r |= npu::LoadThresholds(static_cast<const int32_t*>(o->abs), v[0]);
+        break;
+      case kOpRowThr:
+        r |= npu::EwRowThrToA((int)v[0], (int)v[1], (int)v[2], (int)v[3], v[4]);
+        break;
+      case kOpEw:
+        r |= npu::EwRun(v[0], (int)v[1], (int)v[2], (int)v[3], v[4], (int)v[5], v[6],
+                        y + o->off, 0, v[7]);
+        break;
+      default:
+        r |= npu::EwRunToA(v[0], (int)v[1], (int)v[2], (int)v[3], v[4], (int)v[5], v[6],
+                           (int)v[7], (int)v[8], v[9]);
+        break;
+    }
+  }
+  if (r != 0) return wrote ? -1 : 0;
+  return 1;
+}
+
 // Returns 1 done, 0 nothing written (run unfused), -1 failed after y was
 // partly written or RSQRT's input check failed (the Invoke fails).
 int Run(TfLiteContext* context, const Plan& p) {
@@ -543,7 +772,9 @@ int Run(TfLiteContext* context, const Plan& p) {
 #if LN_BPREFETCH
     FcPrefetchNext(context, p.node[kSteps - 1]);   // used at the last chunk's last step
 #endif
-    const int rr = RunPiped(p, ia, ib, gamma, beta, y, down);
+    const LnProg& g = p.prog[down ? 1 : 0];
+    const int rr = g.op != nullptr ? RunProg(g, ia, ib, gamma, beta, y)
+                                   : RunPiped(p, ia, ib, gamma, beta, y, down);
     npu::SetPrefetch(nullptr);
     return rr;
   }
@@ -651,6 +882,12 @@ void LayerNormPrepare(TfLiteContext* context, const TfLiteNode* last_add) {
   if (q.state == 1 && GetGraphView(context, &g) && MatchResidual(g, i - (kSteps - 1), &q))
     q.start = q.add;
   if (q.state == 1) BuildOnChip(&q);
+#if LN_PREPLAN && !LN_BPREFETCH
+  if (q.piped) {
+    BuildProg(q, false, &q.prog[0]);
+    BuildProg(q, true, &q.prog[1]);
+  }
+#endif
   NPU_TRACE("LN plan: %s%s%s R %d C %d\n", q.state == 1 ? "fused" : "not fused",
             q.onchip ? ", row parameters on chip" : "",
             q.res ? " with the residual ADD" : "", q.R, q.C);
