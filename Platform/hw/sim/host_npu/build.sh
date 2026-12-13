@@ -12,7 +12,7 @@ B=$BUILD/src
 INC="-I$B -I$B/third_party/flatbuffers/include -I$B/third_party/gemmlowp -I$B/third_party/ruy -I$P/app -I$P/project -I$BUILD/generated"
 FLAGS="-O2 -std=c++17 -fno-rtti -fno-exceptions -fpermissive -w -DNPU_HOST_MODEL=1 $EXTRA -DTFLM_MODEL_ENABLED=1 -DMODEL_NAME=\"bert_medium_int8.tflite\" -DTENSOR_ARENA_SIZE=8000000"
 cd "$(dirname "$0")"
-g++ $FLAGS $INC host_ln.cc npu_model.cc stub.cc $P/project/tflm_ops.cc $P/project/data_move_npu.cc \
+g++ $FLAGS $INC ${MAIN:-host_ln.cc} npu_model.cc stub.cc $P/project/tflm_ops.cc $P/project/data_move_npu.cc \
   $P/project/elementwise_lut.cc $P/project/layer_norm_npu.cc $P/project/graph_fuse.cc $P/project/cls_rows.cc $P/project/mask_const.cc $P/project/attn_fuse.cc $P/project/layout_fuse.cc $P/project/fc_npu.cc \
   $P/project/softmax_lut.cc $P/project/npu_final.cc $P/app/model_io.cc \
   $P/models/bert_stream_fe_profile.cc $P/app/perf.cc $B/tensorflow/lite/micro/kernels/elementwise.cc $B/tensorflow/lite/micro/kernels/batch_matmul.cc \

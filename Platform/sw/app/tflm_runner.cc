@@ -20,6 +20,17 @@
 #include "op_profiler.h"
 #endif
 
+// -DPROJECT_DIAG=1: DIAG lines, outside the timed Invoke, that show the
+// graph optimizations are active: plans found in Prepare, then the runs of
+// each Invoke. Expected for this model: attn_const_plans=6,
+// cls_rows_tensors=26, mask_const_plans=1; per sample attn_const_runs=6,
+// mask_const_runs=1.
+#if defined(PROJECT_DIAG) && PROJECT_DIAG
+#include "attn_fuse.h"
+#include "cls_rows.h"
+#include "mask_const.h"
+#endif
+
 // -DMEM_CHECK=1: checksums of the code and the model at a few points
 // (MEMCHK lines), to compare with main.bin and find memory corruption.
 #if defined(MEM_CHECK)
@@ -107,6 +118,10 @@ void tflm_run_inference(void) {
     printf("AllocateTensors failed.\n");
     return;
   }
+#if defined(PROJECT_DIAG) && PROJECT_DIAG
+  printf("DIAG,prepare,attn_const_plans=%d,cls_rows_tensors=%d,mask_const_plans=%d\n",
+         attn_const_plans(), cls_rows_tensors(), mask_const_plans());
+#endif
 
   TfLiteTensor* input_0 = interpreter.input(0);
   TfLiteTensor* input_1 = interpreter.input(1);
@@ -133,6 +148,10 @@ void tflm_run_inference(void) {
 #if defined(OP_PROFILE)
     op_profiler.Reset();
 #endif
+#if defined(PROJECT_DIAG) && PROJECT_DIAG
+    const int diag_attn0 = attn_const_count();
+    const int diag_mask0 = mask_const_count();
+#endif
     uint64_t start_cycles = perf_get_mcycle64();
     TfLiteStatus status = interpreter.Invoke();
     uint64_t cycles = perf_get_mcycle64() - start_cycles;
@@ -151,6 +170,10 @@ void tflm_run_inference(void) {
         
     model_io_verify_output(output, sample_index);
     print_duration(cycles);
+#if defined(PROJECT_DIAG) && PROJECT_DIAG
+    printf("DIAG,sample=%u,attn_const_runs=%d,mask_const_runs=%d\n", (unsigned)sample_index,
+           attn_const_count() - diag_attn0, mask_const_count() - diag_mask0);
+#endif
 #if defined(OP_PROFILE)
     op_profiler.Print(sample_index);
 #endif
