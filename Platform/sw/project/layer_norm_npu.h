@@ -31,6 +31,12 @@ int LayerNormEval(TfLiteContext* context, TfLiteNode* start);
 // (started by its first MEAN, or by the residual ADD before it).
 void LayerNormPrepare(TfLiteContext* context, const TfLiteNode* last_add);
 
+// True when this RSQRT node is step 4 of a fused LayerNorm with the row
+// parameters on chip: its input is then in range for every input x
+// (BuildOnChip), so neither the fused path nor TFLM's RSQRT can fail on
+// stale rows (cls_rows.h treats it as row by row).
+bool LayerNormRowLocal(const TfLiteNode* rsqrt);
+
 // LayerNorms fused so far (diagnostics).
 int layer_norm_fused_count(void);
 // Of them, with the row parameters (mean, rsqrt) computed on the NPU.

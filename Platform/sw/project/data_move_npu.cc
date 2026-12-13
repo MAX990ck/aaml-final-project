@@ -25,6 +25,7 @@
 #include "data_move_npu.h"
 #include "graph_fuse.h"
 #include "layout_fuse.h"
+#include "mask_const.h"
 
 #include "fc_npu.h"
 
@@ -187,6 +188,7 @@ int AliasState(TfLiteContext* context, const TfLiteNode* node) {
 
 TfLiteStatus ReshapeEval(TfLiteContext* context, TfLiteNode* node) {
   if (FuseSkip(node)) return kTfLiteOk;        // done by a fused kernel before it
+  if (MaskConstStart(context, node)) return kTfLiteOk;   // a constant mask chain (mask_const.h)
   const TfLiteEvalTensor* in = tflite::micro::GetEvalInput(context, node, 0);
   TfLiteEvalTensor* out = tflite::micro::GetEvalOutput(context, node, 0);
   if (in->data.raw != out->data.raw && AliasState(context, node) == 1) {

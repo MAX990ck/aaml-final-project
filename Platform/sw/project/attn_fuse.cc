@@ -18,10 +18,12 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "cls_rows.h"
 #include "elementwise_lut.h"
 #include "fc_npu.h"
 #include "graph_fuse.h"
 #include "layout_fuse.h"
+#include "mask_const.h"
 #include "npu_final.h"
 #include "softmax_lut.h"
 #include "softmax_lut_core.h"
@@ -823,6 +825,8 @@ struct ConstAttn {
   int m_mode, tp;
   int H, M, Kk, D, N;                           // heads, query rows, keys, head width, FC outputs
   int8_t zt[256];                               // z for mask byte m (index m + 128)
+  const int8_t* prow;                           // the probability row made in Prepare (a
+                                                // constant mask, mask_const.h), or null
   bool active;                                  // this Invoke: the first node skipped the rest
 };
 
@@ -830,6 +834,7 @@ constexpr int kMaxConst = 16;
 ConstAttn g_const[kMaxConst];
 int g_nconst = 0;
 int g_const_runs = 0;
+int8_t g_cprow[kMaxConst][kMaxKeys] __attribute__((aligned(64)));   // prow of plan k
 
 int8_t g_zrow[kMaxKeys] __attribute__((aligned(64)));
 int8_t g_prow[kMaxKeys] __attribute__((aligned(64)));      // read by the NPU
@@ -1025,12 +1030,23 @@ void AttnConstPrepare(TfLiteContext* context, const TfLiteNode* fo) {
   a.D = D;
   a.N = N;
   a.active = false;
+  a.prow = nullptr;
+  int slot = -1;
   for (int k = 0; k < g_nconst; ++k)
-    if (g_const[k].fo == fo) {                  // a second AllocateTensors
-      g_const[k] = a;
-      return;
-    }
-  if (g_nconst < kMaxConst) g_const[g_nconst++] = a;
+    if (g_const[k].fo == fo) slot = k;          // a second AllocateTensors
+  if (slot < 0 && g_nconst < kMaxConst) slot = g_nconst++;
+  if (slot < 0) return;
+  // a constant mask (mask_const.h): every key's z is zt[v], so the
+  // probability row is the same at every Invoke; made here once
+  int8_t v = 0;
+  if (MaskConstValue(context, c->tm, &v)) {
+    int8_t* pr = g_cprow[slot];
+    memset(g_zrow, a.zt[v + 128], (size_t)Kk);
+    softmax_lut::Run(*st, g_zrow, pr, 1, Kk);
+    npu::CacheClean(pr, (uint32_t)Kk);          // the NPU reads it (PV)
+    a.prow = pr;
+  }
+  g_const[slot] = a;
 }
 
 bool AttnConstStart(TfLiteContext* context, const TfLiteNode* node) {
@@ -1052,12 +1068,18 @@ int AttnConstPV(TfLiteContext* context, TfLiteNode* bmm) {
   if (a == nullptr) return 0;
   a->active = false;
   tflite::MicroContext* mc = tflite::GetMicroContext(context);
-  // the probability row: z from the mask, then the SOFTMAX's own tables
-  const int8_t* m = static_cast<const int8_t*>(mc->GetEvalTensor(a->c->tm)->data.data);
+  // the probability row: made in Prepare (constant mask), or z from the
+  // mask, then the SOFTMAX's own tables
   const int Kk = a->Kk;
-  for (int k = 0; k < Kk; ++k)
-    g_zrow[k] = a->zt[(a->m_mode == npu::kEwCol ? m[k] : m[0]) + 128];
-  softmax_lut::Run(*a->st, g_zrow, g_prow, 1, Kk);
+  const int8_t* prow = a->prow;
+  if (prow == nullptr) {
+    const int8_t* m = static_cast<const int8_t*>(mc->GetEvalTensor(a->c->tm)->data.data);
+    for (int k = 0; k < Kk; ++k)
+      g_zrow[k] = a->zt[(a->m_mode == npu::kEwCol ? m[k] : m[0]) + 128];
+    softmax_lut::Run(*a->st, g_zrow, g_prow, 1, Kk);
+    npu::CacheClean(g_prow, (uint32_t)Kk);
+    prow = g_prow;
+  }
 
   // PV for one query row per head, into R's row layout
   npu::GemmJob j;
@@ -1066,12 +1088,11 @@ int AttnConstPV(TfLiteContext* context, TfLiteNode* bmm) {
             j.N == a->D && j.b_kxn;
   if (ok) {
     static npu::GemmJob js[kMaxConstHeads];
-    npu::CacheClean(g_prow, (uint32_t)Kk);
     npu::CacheClean(j.b, (uint32_t)(H * Kk * a->D));
     npu::CacheFlush(g_crow, (uint32_t)(H * a->D));
     for (int h = 0; h < H; ++h) {
       js[h] = j;
-      js[h].a = g_prow;
+      js[h].a = prow;
       js[h].lda = Kk;
       js[h].M = 1;
       js[h].b = j.b + h * Kk * a->D;
@@ -1085,11 +1106,15 @@ int AttnConstPV(TfLiteContext* context, TfLiteNode* bmm) {
   if (!ok) {
     // the probabilities in full; PV and the nodes after it run as usual
     int8_t* p = static_cast<int8_t*>(mc->GetEvalTensor(a->tp)->data.data);
-    for (int r = 0; r < a->H * a->M; ++r) memcpy(p + r * Kk, g_prow, (size_t)Kk);
+    for (int r = 0; r < a->H * a->M; ++r) memcpy(p + r * Kk, prow, (size_t)Kk);
     return 0;
   }
-  int8_t* out = static_cast<int8_t*>(mc->GetEvalTensor(NodeOut(a->after[2]))->data.data);
-  if (!Broadcast(g_orow, out, a->M, a->N)) {
+  const int to = NodeOut(a->after[2]);
+  int8_t* out = static_cast<int8_t*>(mc->GetEvalTensor(to)->data.data);
+  if (ClsRow0(context, to)) {
+    // only row 0 of the output is read (cls_rows.h): no broadcast
+    memcpy(out, g_orow, (size_t)a->N);
+  } else if (!Broadcast(g_orow, out, a->M, a->N)) {
     // on the CPU (g_orow is not in the D-cache: flushed before the FC wrote it)
     for (int r = 0; r < a->M; ++r) memcpy(out + r * a->N, g_orow, (size_t)a->N);
   }

@@ -51,6 +51,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "cls_rows.h"
 #include "data_move_npu.h"
 #include "elementwise_lut.h"
 #include "fc_npu.h"
@@ -420,10 +421,11 @@ int8_t g_rrow[kMaxRows] __attribute__((aligned(32)));
 // before it runs. One async load at a time: a load waits for the previous
 // one, an EW step for its own table (NPU hold rules).
 //   A buffer: R1[2], R2[2] (rc * cb each), MROW, RROW (rc), GCOL, BCOL (cb)
-// Returns as Run; down: chunks top-down (y above the inputs).
+// Returns as Run; down: chunks top-down (y above the inputs). R: rows 0 ..
+// R - 1 (p.R, or 1 for CLS-only rows, cls_rows.h).
 int RunPiped(const Plan& p, const int8_t* ia, const int8_t* ib, const int8_t* gamma,
-             const int8_t* beta, int8_t* y, bool down) {
-  const int R = p.R, C = p.C, cb = (C + 15) / 16;
+             const int8_t* beta, int8_t* y, bool down, int R) {
+  const int C = p.C, cb = (C + 15) / 16;
   const int rmax = (NPU_A_WORDS - 2 * cb) / (4 * cb + 2);
   if (rmax < 1) return 0;
   const int nch = (R + rmax - 1) / rmax;
@@ -741,7 +743,10 @@ int Run(TfLiteContext* context, const Plan& p) {
   const int8_t* gamma = static_cast<const int8_t*>(mc->GetEvalTensor(p.t[kGamma])->data.data);
   const int8_t* beta = static_cast<const int8_t*>(mc->GetEvalTensor(p.t[kBeta])->data.data);
   int8_t* y = static_cast<int8_t*>(mc->GetEvalTensor(p.t[kY])->data.data);
-  const int R = p.R, C = p.C, cb = (C + 15) / 16;
+  // CLS-only rows (cls_rows.h): when only row 0 of y is read, row 0 alone
+  // (a row of y depends on that row of the inputs only)
+  const int R = ClsRow0(context, p.t[kY]) ? 1 : p.R;
+  const int C = p.C, cb = (C + 15) / 16;
   const uint32_t n = (uint32_t)R * (uint32_t)C;
 
   const int rmax = (NPU_A_WORDS - 2 * cb) / (2 * cb + 2);
@@ -772,9 +777,10 @@ int Run(TfLiteContext* context, const Plan& p) {
 #if LN_BPREFETCH
     FcPrefetchNext(context, p.node[kSteps - 1]);   // used at the last chunk's last step
 #endif
+    // the program is for all p.R rows: fewer rows go through RunPiped
     const LnProg& g = p.prog[down ? 1 : 0];
-    const int rr = g.op != nullptr ? RunProg(g, ia, ib, gamma, beta, y)
-                                   : RunPiped(p, ia, ib, gamma, beta, y, down);
+    const int rr = (g.op != nullptr && R == p.R) ? RunProg(g, ia, ib, gamma, beta, y)
+                                                 : RunPiped(p, ia, ib, gamma, beta, y, down, R);
     npu::SetPrefetch(nullptr);
     return rr;
   }
@@ -859,6 +865,7 @@ int Run(TfLiteContext* context, const Plan& p) {
 }  // namespace
 
 void LayerNormPrepare(TfLiteContext* context, const TfLiteNode* last_add) {
+  ClsRowsReset();                               // it reads the plans (LayerNormRowLocal)
   if (!npu::EwSupported(1) || data_move_model() == nullptr) return;
   tflite::MicroContext* mc = tflite::GetMicroContext(context);
   tflite::MicroGraph& graph = mc->graph();
@@ -919,6 +926,12 @@ int LayerNormEval(TfLiteContext* context, TfLiteNode* start) {
     if (p->onchip) ++g_onchip;
   }
   return st;
+}
+
+bool LayerNormRowLocal(const TfLiteNode* rsqrt) {
+  for (int k = 0; k < g_nplan; ++k)
+    if (g_plan[k].state == 1 && g_plan[k].onchip && g_plan[k].node[4] == rsqrt) return true;
+  return false;
 }
 
 int layer_norm_fused_count(void) { return g_fused; }

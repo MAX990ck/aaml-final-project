@@ -19,7 +19,7 @@ fi
 g++ $FLAGS -DELEMENTWISE_LUT_HOST_TEST $INC -I"$HERE" -I"$HERE/../app" \
   "$HERE/elementwise_lut_test.cc" "$HERE/elementwise_lut.cc" "$HERE/npu_final.cc" \
   "$HERE/layer_norm_npu.cc" "$HERE/data_move_npu.cc" "$HERE/fc_npu.cc" \
-  "$HERE/graph_fuse.cc" "$HERE/attn_fuse.cc" "$HERE/layout_fuse.cc" \
+  "$HERE/graph_fuse.cc" "$HERE/cls_rows.cc" "$HERE/mask_const.cc" "$HERE/attn_fuse.cc" "$HERE/layout_fuse.cc" \
   "$B/tensorflow/lite/micro/kernels/batch_matmul.cc" \
   "$B/tensorflow/lite/micro/kernels/elementwise.cc" \
   "$HERE/../app/perf.cc" "$HERE/../app/software_cfu.cc" "$W/libtflm_host.a" -lm -o "$W/elementwise_lut_test"

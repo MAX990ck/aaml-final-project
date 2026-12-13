@@ -162,8 +162,8 @@ class MicroMutableOpResolver : public MicroOpResolver {
                       ParseCallOnce);
   }
 
-  TfLiteStatus AddCast() {
-    return AddBuiltin(BuiltinOperator_CAST, Register_CAST(), ParseCast);
+  TfLiteStatus AddCast(const TfLiteRegistration& registration = Register_CAST()) {
+    return AddBuiltin(BuiltinOperator_CAST, registration, ParseCast);
   }
 
   TfLiteStatus AddCeil() {
@@ -415,9 +415,8 @@ class MicroMutableOpResolver : public MicroOpResolver {
                       ParsePrelu);
   }
 
-  TfLiteStatus AddQuantize() {
-    return AddBuiltin(BuiltinOperator_QUANTIZE, Register_QUANTIZE(),
-                      ParseQuantize);
+  TfLiteStatus AddQuantize(const TfLiteRegistration& registration = Register_QUANTIZE()) {
+    return AddBuiltin(BuiltinOperator_QUANTIZE, registration, ParseQuantize);
   }
 
   TfLiteStatus AddReadVariable() {

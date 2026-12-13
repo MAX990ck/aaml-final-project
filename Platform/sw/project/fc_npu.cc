@@ -11,8 +11,10 @@
 #include "fc_npu.h"
 
 #include "attn_fuse.h"
+#include "cls_rows.h"
 #include "graph_fuse.h"
 #include "layout_fuse.h"
+#include "mask_const.h"
 #include "npu_final.h"
 #include "tensorflow/lite/kernels/internal/types.h"
 #include "tensorflow/lite/kernels/kernel_util.h"
@@ -80,7 +82,18 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
   micro_context->DeallocateTempTfLiteTensor(filter);
   if (bias != nullptr) micro_context->DeallocateTempTfLiteTensor(bias);
   micro_context->DeallocateTempTfLiteTensor(output);
+  MaskConstBuild(context);                       // constant mask chains (mask_const.h), once
   AttnConstPrepare(context, node);               // the output projection of a constant attention?
+  // CLS-only rows (cls_rows.h): the analysis after the last FC's Prepare
+  // (the LayerNorms before it are prepared then), not at the first Eval
+  GraphView g;
+  if (GetGraphView(context, &g)) {
+    const int i = NodeIndex(g, node);
+    bool last = i >= 0;
+    for (int k = i + 1; last && k < g.nops; ++k)
+      if (NodeCode(g, k) == tflite::BuiltinOperator_FULLY_CONNECTED) last = false;
+    if (last) ClsRowsBuild(context);
+  }
   NPU_TRACE("PREP FC %d: done\n", prep_id);
   return kTfLiteOk;
 }
@@ -111,6 +124,9 @@ void FcJob(TfLiteContext* context, const TfLiteNode* node, const int8_t* alt, np
   j.c = tflite::micro::GetTensorData<int8_t>(output);
   j.ldc = N;
   j.M = M;
+  // CLS-only rows (cls_rows.h): only row 0 of the output is read, and row
+  // 0 of it depends on row 0 of the input alone
+  if (M > 1 && ClsRow0(context, node->outputs->data[kFullyConnectedOutputTensor])) j.M = 1;
   j.K = K;
   j.N = N;
   j.oa = -q.input_zero_point;
