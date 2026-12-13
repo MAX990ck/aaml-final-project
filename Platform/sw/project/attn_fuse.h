@@ -32,6 +32,27 @@ int AttnOnChip(TfLiteContext* context, TfLiteNode* qk);
 // Attentions run on chip so far (diagnostics).
 int attn_onchip_count(void);
 
+// Constant attention (attn_fuse.cc, -DATTN_CONST=0 turns it off): when the
+// chain's z does not depend on the score for any mask byte, every SOFTMAX row
+// is the same function of the mask row, so the Q / K side and the chain do
+// not change the output, and PV, its TRANSPOSE / RESHAPE and the output
+// projection FC have equal rows: one row is computed and broadcast.
+// Prepare hook: the end of every FULLY_CONNECTED's Prepare (the output
+// projection is the last node of the form; the others are prepared by then).
+void AttnConstPrepare(TfLiteContext* context, const TfLiteNode* fc);
+// FULLY_CONNECTED's Eval (after FuseSkip): true when this FC is the first
+// node of a constant attention's Q / K side; the rest of that side and the
+// chain are then in the skip set, and the FC itself is not run.
+bool AttnConstStart(TfLiteContext* context, const TfLiteNode* node);
+// BATCH_MATMUL's Eval (after FuseSkip): the PV of a constant attention
+// whose Q / K side was skipped in this Invoke. 1 done (PV, its TRANSPOSE /
+// RESHAPE and the FC after them; those three are skipped), 0 not done (the
+// probabilities were written in full: run PV as usual), -1 failed.
+int AttnConstPV(TfLiteContext* context, TfLiteNode* bmm);
+// Constant attentions found in Prepare / run so far (diagnostics).
+int attn_const_plans(void);
+int attn_const_count(void);
+
 // Chains fused so far (diagnostics).
 int attn_fused_count(void);
 // Of them, run with the SOFTMAX beside the next FULLY_CONNECTED (EW_RUNs in

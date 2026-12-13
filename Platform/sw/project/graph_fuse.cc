@@ -5,7 +5,7 @@
 #include "tensorflow/lite/micro/micro_context.h"
 
 namespace {
-constexpr int kMaxSkip = 16;
+constexpr int kMaxSkip = 32;   // a constant attention adds up to 16 (attn_fuse.cc)
 const TfLiteNode* g_skip[kMaxSkip];
 int g_nskip = 0;
 }  // namespace

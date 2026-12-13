@@ -10,6 +10,7 @@
 // error) goes to TFLM's Eval.
 #include "fc_npu.h"
 
+#include "attn_fuse.h"
 #include "graph_fuse.h"
 #include "layout_fuse.h"
 #include "npu_final.h"
@@ -79,6 +80,7 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
   micro_context->DeallocateTempTfLiteTensor(filter);
   if (bias != nullptr) micro_context->DeallocateTempTfLiteTensor(bias);
   micro_context->DeallocateTempTfLiteTensor(output);
+  AttnConstPrepare(context, node);               // the output projection of a constant attention?
   NPU_TRACE("PREP FC %d: done\n", prep_id);
   return kTfLiteOk;
 }
@@ -126,6 +128,7 @@ void FcJob(TfLiteContext* context, const TfLiteNode* node, const int8_t* alt, np
 
 TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
   if (FuseSkip(node)) return kTfLiteOk;          // computed by a fused kernel
+  if (AttnConstStart(context, node)) return kTfLiteOk;   // Q / K of a constant attention: not needed
   const OpData* data = static_cast<const OpData*>(node->user_data);
   // the input in a scratch buffer (layout_fuse.h: context form)
   const int8_t* alt = LayoutFcInput(context, node);
@@ -196,6 +199,23 @@ bool FcNpuRunTo(TfLiteContext* context, const TfLiteNode* node, int8_t* out) {
   if (!npu::Gemm(j)) return false;
   LayoutDone(node);
   return true;
+}
+
+bool FcNpuRunRows(TfLiteContext* context, const TfLiteNode* node, const int8_t* a, int rows,
+                  int8_t* out) {
+  const OpData* data = static_cast<const OpData*>(node->user_data);
+  if (data == nullptr || !data->npu || a == nullptr || out == nullptr || rows < 1) return false;
+  npu::GemmJob j;
+  FcJob(context, node, a, &j);
+  j.M = rows;
+  j.c = out;
+  j.ldc = j.N;
+  j.c_split = 0;
+  j.c_split_stride = 0;
+  j.a_tensor = -1;                               // not the input tensor: no A reuse
+  j.coh_a = true;
+  j.coh_c = true;
+  return npu::Gemm(j);
 }
 
 TfLiteRegistration Register_FULLY_CONNECTED_NPU() {

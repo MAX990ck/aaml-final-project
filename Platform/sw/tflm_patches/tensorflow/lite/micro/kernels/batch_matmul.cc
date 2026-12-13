@@ -553,6 +553,8 @@ int NpuBatchMatMul(TfLiteContext* context, const TfLiteNode* node, const OpData&
 
 TfLiteStatus BatchMatMulEval(TfLiteContext* context, TfLiteNode* node) {
   if (FuseSkip(node)) return kTfLiteOk;          // computed by a fused kernel
+  const int cst = AttnConstPV(context, node);  // PV of a constant attention: one row
+  if (cst != 0) return cst > 0 ? kTfLiteOk : kTfLiteError;
   const int att = AttnOnChip(context, node);   // QK .. AV of one attention on chip
   if (att != 0) return att > 0 ? kTfLiteOk : kTfLiteError;
   EvalOpContext op_context(context, node);

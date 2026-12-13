@@ -25,6 +25,7 @@
 #include "npu_final.h"
 #include "softmax_lut.h"
 #include "softmax_lut_core.h"
+#include "tensorflow/lite/c/builtin_op_data.h"
 #include "tensorflow/lite/micro/micro_context.h"
 
 namespace {
@@ -775,3 +776,327 @@ int attn_onchip_count(void) { return g_onchip; }
 
 int attn_fused_count(void) { return g_fused; }
 int attn_tail_count(void) { return g_tails; }
+
+// ---------------- constant attention (A+) ----------------
+//
+// When the chain's z does not depend on the score s for any mask byte m
+// (checked in Prepare on all 65536 (s, m) pairs with the composed block,
+// which Build checked against the three nodes), z only depends on the mask
+// row: every SOFTMAX row is the same for all query rows and heads, and Q / K
+// (their FCs, RESHAPE / TRANSPOSE nodes and the QK BATCH_MATMUL) do not
+// change the output. Then, per Invoke:
+//   - the Eval of the first of those nodes (an FC) puts the rest of them and
+//     the chain (MUL, ADD, ADD, SOFTMAX) in the skip set
+//   - PV's Eval makes the one probability row from the mask (zt, then the
+//     SOFTMAX's own tables on the CPU: softmax_lut::Run, bit-exact), runs PV
+//     for one query row per head into a row in R's layout ([M][H * D], head h
+//     at column h * D), the output projection FC for that one row, and
+//     broadcasts the FC's row to all M rows of its output (EW COPY with a
+//     column operand); the TRANSPOSE, RESHAPE and FC after PV are skipped.
+// Each output row of PV, of the TRANSPOSE / RESHAPE and of the FC is a
+// function of its own input row only, and those rows are all equal, so the
+// bytes are those of the unfused nodes for any input. An NPU error before
+// the broadcast writes the probability row to every row of the SOFTMAX
+// output and lets PV and the nodes after it run as usual.
+// -DATTN_CONST=0 turns it off.
+#ifndef ATTN_CONST
+#define ATTN_CONST 1
+#endif
+
+namespace {
+
+constexpr int kMaxDead = 12;                    // Q / K side nodes
+constexpr int kMaxConstSkip = kMaxDead + 4;     // and MUL, ADD, ADD, SOFTMAX
+constexpr int kMaxConstHeads = 64;
+constexpr int kMaxKeys = 1024;
+constexpr int kMaxRow = 2048;
+
+struct ConstAttn {
+  const TfLiteNode* fo;                         // key: the output projection FC
+  const Chain* c;
+  const TfLiteNode* first;                      // its Eval skips the rest
+  const TfLiteNode* skip[kMaxConstSkip];
+  int nskip;
+  TfLiteNode* pv;
+  const TfLiteNode* after[3];                   // TRANSPOSE, RESHAPE, the FC
+  const softmax_lut::Tables* st;
+  int m_mode, tp;
+  int H, M, Kk, D, N;                           // heads, query rows, keys, head width, FC outputs
+  int8_t zt[256];                               // z for mask byte m (index m + 128)
+  bool active;                                  // this Invoke: the first node skipped the rest
+};
+
+constexpr int kMaxConst = 16;
+ConstAttn g_const[kMaxConst];
+int g_nconst = 0;
+int g_const_runs = 0;
+
+int8_t g_zrow[kMaxKeys] __attribute__((aligned(64)));
+int8_t g_prow[kMaxKeys] __attribute__((aligned(64)));      // read by the NPU
+int8_t g_crow[kMaxRow] __attribute__((aligned(64)));       // PV's row, written by the NPU
+int8_t g_orow[kMaxRow] __attribute__((aligned(64)));       // the FC's row, written by the NPU
+
+int Producer(const GraphView& g, int t) {
+  for (int j = 0; j < g.nops; ++j) {
+    const TfLiteIntArray* o = g.nar[j].node.outputs;
+    if (o == nullptr) continue;
+    for (int k = 0; k < o->size; ++k)
+      if (o->data[k] == t) return j;
+  }
+  return -1;
+}
+
+bool InList(const int* l, int n, int x) {
+  for (int k = 0; k < n; ++k)
+    if (l[k] == x) return true;
+  return false;
+}
+
+// every reader of t is one of the n nodes in l, and t is not a subgraph output
+bool ReadersIn(const GraphView& g, int t, const int* l, int n) {
+  for (int j = 0; j < g.nops; ++j) {
+    const TfLiteIntArray* in = g.nar[j].node.inputs;
+    if (in == nullptr || InList(l, n, j)) continue;
+    for (int k = 0; k < in->size; ++k)
+      if (in->data[k] == t) return false;
+  }
+  if (g.sg->outputs() != nullptr)
+    for (unsigned k = 0; k < g.sg->outputs()->size(); ++k)
+      if (g.sg->outputs()->Get(k) == t) return false;
+  return true;
+}
+
+bool Dims4(const TfLiteEvalTensor* t, int d1, int d2, int d3) {
+  return t != nullptr && t->type == kTfLiteInt8 && t->dims->size == 4 && t->dims->data[0] == 1 &&
+         t->dims->data[1] == d1 && t->dims->data[2] == d2 && t->dims->data[3] == d3;
+}
+
+// row (C bytes, in memory) to all R rows of out (dense) on the NPU
+bool Broadcast(const int8_t* row, int8_t* out, int R, int C) {
+  if (!npu::EwSupported(C) || R < 1 || R > NPU_MAX_M) return false;
+  npu::CacheFlush(out, (uint32_t)(R * C));
+  uint32_t r = npu::Sync();
+  r |= npu::LoadA(row, 1, C, 0, 0);
+  r |= npu::EwRun(NPU_EWM_COPY, R, C, 0, NPU_EW_CSTEP, 0, 0u, out, 0);
+  return r == 0;
+}
+
+}  // namespace
+
+void AttnConstPrepare(TfLiteContext* context, const TfLiteNode* fo) {
+  if (!ATTN_CONST || g_nchain == 0) return;
+  GraphView g;
+  if (!GetGraphView(context, &g)) return;
+  const int i = NodeIndex(g, fo);
+  if (i < 3 || NodeCode(g, i) != tflite::BuiltinOperator_FULLY_CONNECTED ||
+      NodeCode(g, i - 1) != tflite::BuiltinOperator_RESHAPE ||
+      NodeCode(g, i - 2) != tflite::BuiltinOperator_TRANSPOSE ||
+      NodeCode(g, i - 3) != tflite::BuiltinOperator_BATCH_MATMUL)
+    return;
+  TfLiteNode* pv = const_cast<TfLiteNode*>(&g.nar[i - 3].node);
+  const TfLiteNode* tr = &g.nar[i - 2].node;
+  const TfLiteNode* rs = &g.nar[i - 1].node;
+  const int to = NodeOut(pv), tt = NodeOut(tr), tr2 = NodeOut(rs), tf = NodeOut(fo);
+  if (to < 0 || tt < 0 || tr2 < 0 || tf < 0 || tr->inputs == nullptr || tr->inputs->data[0] != to ||
+      rs->inputs == nullptr || rs->inputs->data[0] != tt || fo->inputs == nullptr ||
+      fo->inputs->size < 2 || fo->inputs->data[0] != tr2 || pv->inputs == nullptr ||
+      pv->inputs->size != 2)
+    return;
+  if (!OnlyReadBy(g, to, i - 2, i - 2) || !OnlyReadBy(g, tt, i - 1, i - 1) ||
+      !OnlyReadBy(g, tr2, i, i))
+    return;
+  // PV = BATCH_MATMUL(P, V), P the SOFTMAX output, read by PV alone
+  const int tp = pv->inputs->data[0], tv = pv->inputs->data[1];
+  const TfLiteBatchMatMulParams* bp = static_cast<const TfLiteBatchMatMulParams*>(pv->builtin_data);
+  if (bp == nullptr || bp->adj_x || bp->adj_y || !OnlyReadBy(g, tp, i - 3, i - 3)) return;
+  const int js = Producer(g, tp);
+  if (js < 0 || js >= i - 3 || NodeCode(g, js) != tflite::BuiltinOperator_SOFTMAX) return;
+  const TfLiteNode* smx = &g.nar[js].node;
+  if (smx->inputs == nullptr || smx->inputs->size != 1) return;
+  const Chain* c = nullptr;
+  for (int k = 0; k < g_nchain; ++k)
+    if (g_chain[k].tz == smx->inputs->data[0]) c = &g_chain[k];
+  if (c == nullptr) return;
+  const int jm = NodeIndex(g, c->mul);
+  if (jm < 1 || jm + 2 >= js || !OnlyReadBy(g, c->ts, jm, jm) || !OnlyReadBy(g, c->tz, js, js))
+    return;
+  const softmax_lut::Tables* st = nullptr;
+  if (!SoftmaxNodeTables(g.nar[js].registration, smx, &st)) return;
+  // shapes: P [1][H][M][Kk], V [1][H][Kk][D], PV [1][H][M][D], the FC
+  // [M][H * D] x [N][H * D] -> M * N
+  tflite::MicroContext* mc = tflite::GetMicroContext(context);
+  const TfLiteEvalTensor* P = mc->GetEvalTensor(tp);
+  if (P == nullptr || P->dims->size != 4) return;
+  const int H = P->dims->data[1], M = P->dims->data[2], Kk = P->dims->data[3];
+  const TfLiteEvalTensor* V = mc->GetEvalTensor(tv);
+  if (V == nullptr || V->dims->size != 4) return;
+  const int D = V->dims->data[3];
+  const TfLiteEvalTensor* W = mc->GetEvalTensor(fo->inputs->data[1]);
+  const TfLiteEvalTensor* F = mc->GetEvalTensor(tf);
+  if (!Dims4(P, H, M, Kk) || !Dims4(V, H, Kk, D) || !Dims4(mc->GetEvalTensor(to), H, M, D) ||
+      W == nullptr || W->type != kTfLiteInt8 || W->dims->size != 2 || F == nullptr ||
+      F->type != kTfLiteInt8)
+    return;
+  // the TRANSPOSE is (0, 2, 1, 3) and the RESHAPE gives M rows of H * D:
+  // row m of the FC's input is head h's row m at columns h * D ..
+  if (tr->inputs->size != 2 || !IsConstTensor(g, tr->inputs->data[1])) return;
+  const TfLiteEvalTensor* perm = mc->GetEvalTensor(tr->inputs->data[1]);
+  if (perm == nullptr || perm->type != kTfLiteInt32 || perm->dims->size != 1 ||
+      perm->dims->data[0] != 4 || perm->data.i32[0] != 0 || perm->data.i32[1] != 2 ||
+      perm->data.i32[2] != 1 || perm->data.i32[3] != 3)
+    return;
+  const TfLiteEvalTensor* X = mc->GetEvalTensor(tr2);
+  if (X == nullptr) return;
+  int nx = 1;
+  for (int k = 0; k < X->dims->size; ++k) nx *= X->dims->data[k];
+  const int N = W->dims->data[0];
+  int nf = 1;
+  for (int k = 0; k < F->dims->size; ++k) nf *= F->dims->data[k];
+  if (nx != M * H * D || W->dims->data[1] != H * D || nf != M * N || c->R != H * M || c->C != Kk ||
+      H > kMaxConstHeads || Kk > kMaxKeys || Kk > NPU_MAX_KN || H * D > kMaxRow ||
+      N > kMaxRow || M > NPU_MAX_M)
+    return;
+
+  ConstAttn a;
+  memset(&a, 0, sizeof(a));
+  // z for each mask byte, the same for every score byte
+  a.m_mode = c->s_is_x ? c->y_mode : c->x_mode;
+  if (a.m_mode != npu::kEwCol && a.m_mode != npu::kEwScalar) return;
+  const EwNodeInfo e{nullptr, c->blk, NPU_EWM_AADD, false, 0, 0, 0, 0};
+  for (int m = -128; m < 128; ++m) {
+    int8_t z0 = 0;
+    for (int s = -128; s < 128; ++s) {
+      const int8_t z = c->s_is_x ? EwNodeApply(e, (int8_t)s, (int8_t)m)
+                                 : EwNodeApply(e, (int8_t)m, (int8_t)s);
+      if (s == -128) z0 = z;
+      else if (z != z0) return;
+    }
+    a.zt[m + 128] = z0;
+  }
+  // the Q / K side: from the QK node back, every node whose outputs only
+  // nodes of the set read
+  int dead[kMaxDead];
+  int nd = 0;
+  const int jq = Producer(g, c->ts);
+  if (jq < 0 || jq >= jm) return;
+  dead[nd++] = jq;
+  for (bool grew = true; grew;) {
+    grew = false;
+    for (int x = 0; x < nd; ++x) {
+      const TfLiteIntArray* in = g.nar[dead[x]].node.inputs;
+      if (in == nullptr) continue;
+      for (int k = 0; k < in->size; ++k) {
+        const int t = in->data[k];
+        if (t < 0 || IsConstTensor(g, t)) continue;
+        const int p = Producer(g, t);
+        if (p < 0 || InList(dead, nd, p)) continue;
+        const TfLiteIntArray* po = g.nar[p].node.outputs;
+        bool only = po != nullptr;
+        for (int q = 0; only && q < po->size; ++q) only = ReadersIn(g, po->data[q], dead, nd);
+        if (!only) continue;
+        if (nd == kMaxDead) return;
+        dead[nd++] = p;
+        grew = true;
+      }
+    }
+  }
+  int f = 0;
+  for (int x = 1; x < nd; ++x)
+    if (dead[x] < dead[f]) f = x;
+  if (NodeCode(g, dead[f]) != tflite::BuiltinOperator_FULLY_CONNECTED) return;
+  a.fo = fo;
+  a.c = c;
+  a.first = &g.nar[dead[f]].node;
+  for (int x = 0; x < nd; ++x)
+    if (x != f) a.skip[a.nskip++] = &g.nar[dead[x]].node;
+  a.skip[a.nskip++] = c->mul;
+  a.skip[a.nskip++] = c->add1;
+  a.skip[a.nskip++] = c->add2;
+  a.skip[a.nskip++] = smx;
+  a.pv = pv;
+  a.after[0] = tr;
+  a.after[1] = rs;
+  a.after[2] = fo;
+  a.st = st;
+  a.tp = tp;
+  a.H = H;
+  a.M = M;
+  a.Kk = Kk;
+  a.D = D;
+  a.N = N;
+  a.active = false;
+  for (int k = 0; k < g_nconst; ++k)
+    if (g_const[k].fo == fo) {                  // a second AllocateTensors
+      g_const[k] = a;
+      return;
+    }
+  if (g_nconst < kMaxConst) g_const[g_nconst++] = a;
+}
+
+bool AttnConstStart(TfLiteContext* context, const TfLiteNode* node) {
+  (void)context;
+  for (int k = 0; k < g_nconst; ++k) {
+    ConstAttn& a = g_const[k];
+    if (a.first != node) continue;
+    FuseSkipAdd(a.skip, a.nskip);
+    a.active = true;
+    return true;
+  }
+  return false;
+}
+
+int AttnConstPV(TfLiteContext* context, TfLiteNode* bmm) {
+  ConstAttn* a = nullptr;
+  for (int k = 0; k < g_nconst; ++k)
+    if (g_const[k].pv == bmm && g_const[k].active) a = &g_const[k];
+  if (a == nullptr) return 0;
+  a->active = false;
+  tflite::MicroContext* mc = tflite::GetMicroContext(context);
+  // the probability row: z from the mask, then the SOFTMAX's own tables
+  const int8_t* m = static_cast<const int8_t*>(mc->GetEvalTensor(a->c->tm)->data.data);
+  const int Kk = a->Kk;
+  for (int k = 0; k < Kk; ++k)
+    g_zrow[k] = a->zt[(a->m_mode == npu::kEwCol ? m[k] : m[0]) + 128];
+  softmax_lut::Run(*a->st, g_zrow, g_prow, 1, Kk);
+
+  // PV for one query row per head, into R's row layout
+  npu::GemmJob j;
+  int H = 0;
+  bool ok = tflite::BatchMatMulNpuJob(context, bmm, &j, &H) && H == a->H && j.K == Kk &&
+            j.N == a->D && j.b_kxn;
+  if (ok) {
+    static npu::GemmJob js[kMaxConstHeads];
+    npu::CacheClean(g_prow, (uint32_t)Kk);
+    npu::CacheClean(j.b, (uint32_t)(H * Kk * a->D));
+    npu::CacheFlush(g_crow, (uint32_t)(H * a->D));
+    for (int h = 0; h < H; ++h) {
+      js[h] = j;
+      js[h].a = g_prow;
+      js[h].lda = Kk;
+      js[h].M = 1;
+      js[h].b = j.b + h * Kk * a->D;
+      js[h].c = g_crow + h * a->D;
+      js[h].ldc = H * a->D;
+    }
+    ok = npu::GemmBatch(js, H);
+  }
+  // the output projection for that row
+  if (ok) ok = FcNpuRunRows(context, a->after[2], g_crow, 1, g_orow);
+  if (!ok) {
+    // the probabilities in full; PV and the nodes after it run as usual
+    int8_t* p = static_cast<int8_t*>(mc->GetEvalTensor(a->tp)->data.data);
+    for (int r = 0; r < a->H * a->M; ++r) memcpy(p + r * Kk, g_prow, (size_t)Kk);
+    return 0;
+  }
+  int8_t* out = static_cast<int8_t*>(mc->GetEvalTensor(NodeOut(a->after[2]))->data.data);
+  if (!Broadcast(g_orow, out, a->M, a->N)) {
+    // on the CPU (g_orow is not in the D-cache: flushed before the FC wrote it)
+    for (int r = 0; r < a->M; ++r) memcpy(out + r * a->N, g_orow, (size_t)a->N);
+  }
+  FuseSkipAdd(a->after, 3);
+  ++g_const_runs;
+  return 1;
+}
+
+int attn_const_plans(void) { return g_nconst; }
+int attn_const_count(void) { return g_const_runs; }

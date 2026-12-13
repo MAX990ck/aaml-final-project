@@ -14,3 +14,4 @@ Platform/hw/sim/vectors/fc_vectors.txt
 # personal docs (not published)
 /design.md
 /optimizations.md
+/attn_const_notes.md

@@ -20,6 +20,13 @@ bool FcNpuReadsInputFirst(TfLiteContext* context, const TfLiteNode* node);
 // done (not the NPU form, or an NPU error).
 bool FcNpuRunTo(TfLiteContext* context, const TfLiteNode* node, int8_t* out);
 
+// The node's NPU path for `rows` rows of input `a` (rows x K bytes, dense,
+// written by the CPU or the NPU) into `out` (rows x N bytes, dense), no
+// output layout (attn_fuse.cc: the constant attention's one row). False:
+// not done (not the NPU form, or an NPU error).
+bool FcNpuRunRows(TfLiteContext* context, const TfLiteNode* node, const int8_t* a, int rows,
+                  int8_t* out);
+
 // Looks past `node` (over RESHAPE / TRANSPOSE nodes and nodes in the skip
 // set) for the next node to run; when it is a FULLY_CONNECTED on the NPU,
 // sets it as the GEMM to prefetch (npu::SetPrefetch: its first B tile is
