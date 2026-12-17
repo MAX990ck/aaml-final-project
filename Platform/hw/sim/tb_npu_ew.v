@@ -1075,8 +1075,8 @@ module tb_npu_ew;
       cmd_ok(7'h00, M, (N2 << 16) | N, t);
       cmd_ok(7'h05, N, N2, t);
       cmd_ok(7'h10, BASE + GC_AT + 32'h8000, 32'd1, t);          // R bank 0, word 0
+      cmd_ok(7'h05, N2, N2, t);                                   // B rows N2 apart
       cmd_ok(7'h11, BASE + GB_AT + 32'h4000, 32'd3, t);
-      cmd_ok(7'h05, N2, N2, t);
       cmd_ok(7'h13, BASE + GC_AT + 32'he000, 32'd7, t);
       for (m = 0; m < M; m = m + 1)
         for (c = 0; c < N2; c = c + 1)
