@@ -89,6 +89,10 @@
                                               // bytes) to R (ob at the job's start): the rows
                                               // are a GEMM A operand without a LOAD_A
 #define NPU_EW_RTBANK(b) ((uint32_t)(b) << 8) // EW_RUN rs2[7]: the R bank (bank 1: R <= 512)
+#define NPU_EW_RSUMS (1u << 9)                // EW_RUN to A: each row's sum of its C bytes to
+                                              // the EW row-sum RAM (C >= 64)
+#define NPU_EW_FROMRS (1u << 10)              // EW_RUN RSUM with NPU_EW_THR: the sums from
+                                              // that RAM (no A reads; rows of the last RSUMS)
 #define NPU_EW_CSTEP (1u << 16)               // SET_EWX / Y: one word per 16 columns
 #define NPU_EW_YPRM (1u << 17)                // SET_EWY: OUT row parameters from STAT
 #define NPU_EW_MODE(m) ((uint32_t)(m) << 16)  // SET_EWSHAPE: NPU_EwCore mode

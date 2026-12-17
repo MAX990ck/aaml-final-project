@@ -780,6 +780,88 @@ module tb_npu_ew;
     end
   endtask
 
+
+  // ---------------- fused row sums: EW_RUN to A rs2[9], then RSUM rs2[10] ----------------
+  // pass 1: f(x, y) -> A[dst] (row step rs), its row sums to the EW core's
+  // row-sum RAM; pass 2: RSUM through new thresholds from that RAM (no A
+  // reads) -> A[dst2]; COPY out; reference: the sums of the pass-1 bytes
+  reg signed [31:0] fr_sum [0:1023];
+  task run_frs(input integer R, input integer C, input integer my, input integer pad);
+    integer i, j, m, c, cb, xw, yw, rs, dst, dst2, t, t1, t2, n_bad, lo, hi, tmp, n;
+    reg [7:0] x, y, want;
+    begin
+      cb   = (C + 15) / 16;
+      xw   = R * cb;
+      yw   = op_words(my, R, C);
+      rs   = cb + pad;
+      dst  = xw + yw + 3;
+      dst2 = dst + R * rs + 1;
+      load_op(X_AT, FULL, R, C, 0, 0, t);
+      load_op(Y_AT, my, R, C, 0, xw, t);
+      set_op(7'h07, FULL, C, 0);
+      set_op(7'h08, my, C, xw);
+      cmd_ok(7'h06, R, (ew_mode << 16) | C, t);
+      cmd_ok(7'h16, (rs << 16) | dst, 32'h208, t1);         // to A, row sums
+      for (m = 0; m < R; m = m + 1) begin
+        fr_sum[m] = 0;
+        for (c = 0; c < C; c = c + 1) begin
+          x = op_val(X_AT, FULL, m, c, 0, C);
+          y = op_val(Y_AT, my, m, c, 0, C);
+          fr_sum[m] = fr_sum[m] + $signed(ar_out(ew_mode, x, y));
+        end
+      end
+      // new thresholds at table word 512 (the ARITH ones are gone after this)
+      lo = -128 * C;
+      hi = 127 * C;
+      for (j = 0; j < 255; j = j + 1) ath[j] = lo / 8 + ($urandom % ((hi - lo) / 4 + 1));
+      for (j = 0; j < 255; j = j + 1)
+        for (i = 0; i < 254 - j; i = i + 1)
+          if (ath[i] > ath[i+1]) begin tmp = ath[i]; ath[i] = ath[i+1]; ath[i+1] = tmp; end
+      ath[0] = 32'h8000_0000;
+      ath[60] = ath[59];
+      for (j = 252; j < 255; j = j + 1) ath[j] = 32'h7fff_ffff;
+      for (m = 0; m < R; m = m + 3) ath[100 + (m % 100)] = fr_sum[m];   // ties: t == sum counts
+      for (j = 0; j < 255; j = j + 1)
+        for (i = 0; i < 254 - j; i = i + 1)
+          if ($signed(ath[i]) > $signed(ath[i+1])) begin tmp = ath[i]; ath[i] = ath[i+1]; ath[i+1] = tmp; end
+      for (i = 0; i < 256; i = i + 1) begin
+        tmp = (i < 255) ? ath[i] : 0;
+        {u_mem.mem[T_AT + 4*i + 3], u_mem.mem[T_AT + 4*i + 2], u_mem.mem[T_AT + 4*i + 1],
+         u_mem.mem[T_AT + 4*i]} = tmp;
+      end
+      cmd_ok(7'h00, 1, (16 << 16) | 1020, t);
+      cmd_ok(7'h05, 0, 0, t);
+      cmd_ok(7'h10, BASE + T_AT, (128 << 16) | 32'd3, t_tab);
+      // RSUM from the row-sum RAM (the X operand points at garbage: unread)
+      cmd_ok(7'h07, 4000, (1 << 16) | cb, t);
+      cmd_ok(7'h06, R, (2 << 16) | C, t);
+      cmd_ok(7'h16, (1 << 16) | dst2, 32'h418, t2);
+      for (i = 0; i < R * 16 + 16; i = i + 1) u_mem.mem[O_AT + i] = i * 37 + 5;
+      cmd_ok(7'h07, dst2, (1 << 16) | 1, t);
+      cmd_ok(7'h06, R, (1 << 16) | 16, t);
+      cmd_ok(7'h05, 0, 0, t);
+      cmd_ok(7'h16, BASE + O_AT, 32'd1, t);
+      n_bad = 0;
+      for (m = 0; m < R; m = m + 1) begin
+        n = 0;
+        for (j = 0; j < 255; j = j + 1) if ($signed(ath[j]) <= fr_sum[m]) n = n + 1;
+        want = n - 128;
+        for (i = 0; i < 16; i = i + 1)
+          if (u_mem.mem[O_AT + 16 * m + i] !== (i == 0 ? want : 8'd0)) begin
+            n_bad = n_bad + 1;
+            if (n_bad <= 5) $display("  MISMATCH frs row %0d byte %0d: got %0d want %0d (sum %0d)",
+                                     m, i, u_mem.mem[O_AT + 16 * m + i], i == 0 ? want : 0, fr_sum[m]);
+          end
+      end
+      for (i = R * 16; i < R * 16 + 16; i = i + 1)
+        if (u_mem.mem[O_AT + i] !== ((i * 37 + 5) & 255)) n_bad = n_bad + 1;
+      errors = errors + n_bad;
+      $display("fused rsum mode %0d R %0d C %0d y %0d row step %0d: to A %0d, RSUM from RAM %0d cycles, %0d errors",
+               ew_mode, R, C, my, rs, t1, t2, n_bad);
+      ncases = ncases + 1;
+    end
+  endtask
+
   // ---------------- softmax: STAT then OUT ----------------
   reg [31:0] sm_exp [0:255];
   reg [31:0] sm_acc [0:255];
@@ -1202,6 +1284,12 @@ module tb_npu_ew;
     u_mem.stall_pct = 0;
     run_rsum_thr(1, 2048, 1);
     u_mem.stall_pct = 20;
+    load_arith(5); run_frs(63, 512, FULL, 0);  // LayerNorm: residual ADD, MEAN
+    load_arith(7); run_frs(63, 512, ROW, 0);   //   SQD, MEAN
+    load_arith(5); run_frs(5, 77, FULL, 2);    // ragged row, padded row step
+    load_arith(6); run_frs(1, 2048, ROW, 0);
+    u_mem.stall_pct = 0;
+    load_arith(5); run_frs(125, 64, FULL, 0);
     load_sm_tables(200);
     run_softmax(40, 125, 0, 0);
     run_softmax(9, 37, 3, 0);

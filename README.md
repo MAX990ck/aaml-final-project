@@ -137,3 +137,23 @@ host 模型上 5 筆公開測資的輸出和修改前逐 byte 相同，40 筆隨
 
 **修改的檔案**
 `Platform/sw/project/attn_fuse.cc/.h`、`Platform/sw/project/fc_npu.cc`、`Platform/sw/app/op_profiler.cc/.h`、`Platform/sw/app/tflm_runner.cc`
+
+### 優化：LayerNorm 的列和留在 NPU 上（不再回讀 A buffer）
+
+**問題**
+LayerNorm 在 NPU 上以 EW 步驟串成管線：residual ADD → MEAN → SQD → MEAN → …。兩個 MEAN 都要把前一步剛寫進 A buffer 的整塊資料再讀一次來求列和，每個 chunk 多花約 4k cycles，而這些和其實在寫入時就能算出來。
+
+**修改內容**
+`NPU.v`、`NPU_EwCore.v`：EW_RUN 寫回 A buffer 時，寫入端原本就為 attention 的 row term 計算每列的和；新增 rs2[9]，把這個和存進 EW core 的 row-sum RAM（1024 × 20 bit，1 個 RAMB18）。RSUM 搭配門檻（rs2[4]）再帶 rs2[10] 時，直接從這個 RAM 取列和送進門檻搜尋，不讀 A buffer（每列約 12 cycles）。下一個 EW_RUN 會等列和寫完才開始。
+`layer_norm_npu.cc`：residual ADD 與 SQD 帶 `NPU_EW_RSUMS`，後面的兩個 MEAN 帶 `NPU_EW_FROMRS`（列長 ≥ 64 才使用；`LN_FUSE_RSUM=0` 可關閉）。`npu_final.h` 新增這兩個旗標，host 模型 `npu_model.cc` 也加入 row-sum RAM。
+
+**正確性**
+`tb_npu_ew` 新增 5 個案例（R = 1、5、63、125，C = 64、77、512、2048，含列距 padding 與 20% AXI 停頓），全部 0 錯誤；舊 RTL 跑同樣案例會出錯，確認測得到新路徑。`tb_npu`、`tb_npu_fc`、`tb_gemm_core` 全部通過（`tb_npu_ew` 的 att 案例新舊 RTL 一樣失敗，是原本就有的問題）。host 模型上 5 筆公開測資的輸出和修改前逐 byte 相同，90 筆隨機輸入和 TFLM 參考實作逐 byte 相同；故意改錯存下的列和，輸出就會錯。上板 5 筆公開測資全部 PASS，post-route WNS +0.179 ns，BRAM 122/135。
+
+**效果**
+用 driver 錄下的 LayerNorm 命令在 RTL 上重放，每個 LN 從 103.5k 降到 101.5k cycles。上板 5 筆總時間從 1082 ms 降到 1076 ms（70.35 M → 69.97 M cycles）。
+
+另外試過兩種調整 chunk 的作法，在 RTL 重放上都沒有變快，所以沒有採用：把第一個或最後一個 chunk 縮小（18 種切法全都比平均切慢），以及跳過 table 中已經相同的部分（每個 LN 只能少讀約 4.7% 的 table）。原因是 LayerNorm 被 AXI 的總讀取量卡住。
+
+**修改的檔案**
+`Platform/hw/srcs/NPU.v`、`Platform/hw/srcs/NPU_EwCore.v`、`Platform/hw/srcs/README.md`、`Platform/hw/sim/tb_npu_ew.v`、`Platform/hw/sim/host_npu/npu_model.cc`、`Platform/sw/project/layer_norm_npu.cc`、`Platform/sw/project/npu_final.h`

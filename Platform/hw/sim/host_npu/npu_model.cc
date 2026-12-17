@@ -41,6 +41,9 @@ uint8_t Op(uint32_t b, uint32_t r, uint32_t c, uint32_t m, uint32_t col) {
 
 // STAT row parameters {scale, shift, max} (NPU_SmRecip: GetReciprocal)
 int32_t prm_scale_[1024], prm_shift_[1024], prm_max_[1024];
+// EW row-sum RAM: an EW_RUN to A with rs2[9] stores each row's sum of its C
+// output bytes; RSUM with rs2[4] | rs2[10] takes the sums from it
+int32_t rsr_[1024];
 
 uint32_t EwRun(uintptr_t rs1, uint32_t rs2) {
   const uint32_t R = er_, C = ec_ ? ec_ : 2048, mode = em_;
@@ -83,7 +86,8 @@ uint32_t EwRun(uintptr_t rs1, uint32_t rs2) {
     }
     if (mode == 2) {
       int32_t s = 0;
-      for (uint32_t c = 0; c < C; ++c) s += (int8_t)Op(xb_, xr_, xc_, m, c);
+      if ((rs2 & 16) && (rs2 & 1024)) s = rsr_[m & 1023];   // rs2[10]: from the row-sum RAM
+      else for (uint32_t c = 0; c < C; ++c) s += (int8_t)Op(xb_, xr_, xc_, m, c);
       memset(&out[m * 16], 0, 16);
       if (rs2 & 16) {                        // rs2[4]: count of thresholds <= s, - 128
         int n = 0;
@@ -116,6 +120,12 @@ uint32_t EwRun(uintptr_t rs1, uint32_t rs2) {
     const uint32_t dst = (uint32_t)rs1 & 0x1fff, drs = ((uint32_t)rs1 >> 16) & 0x1fff;
     const bool rec = (mode == 2 || mode == 3);   // records: one A word per row
     const uint32_t nb = rec ? 1 : cb;
+    if (!rec && (rs2 & 512))                     // rs2[9]: row sums to the row-sum RAM
+      for (uint32_t m = 0; m < R && m < 1024; ++m) {
+        int32_t s = 0;
+        for (uint32_t c = 0; c < C; ++c) s += (int8_t)out[m * cb * 16 + c];
+        rsr_[m] = s;
+      }
     for (uint32_t m = 0; m < R; ++m)
       for (uint32_t c = 0; c < nb * 16; ++c)
         A[(dst + m * drs + c / 16) & 8191][c % 16] = out[m * (rec ? 16 : cb * 16) + c];

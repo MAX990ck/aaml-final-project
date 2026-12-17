@@ -42,6 +42,9 @@
 #ifndef LN_RES3
 #define LN_RES3 1        // residual RunPiped: next chunk's b whole at the last step
 #endif                   // (3 loads); 0: a and b in halves at steps 0, 2, 4, 5
+#ifndef LN_FUSE_RSUM
+#define LN_FUSE_RSUM 1   // the residual ADD / SQD keep their row sums on the NPU
+#endif                   // (NPU_EW_RSUMS): the MEAN after reads them, not A
 #ifndef LN_PREPLAN
 #define LN_PREPLAN 1     // RunPiped's calls made in Prepare (LnProg), Eval replays
 #endif                   // them; 0: RunPiped works them out at every Eval
@@ -423,6 +426,17 @@ int8_t g_rrow[kMaxRows] __attribute__((aligned(32)));
 //   A buffer: R1[2], R2[2] (rc * cb each), MROW, RROW (rc), GCOL, BCOL (cb)
 // Returns as Run; down: chunks top-down (y above the inputs). R: rows 0 ..
 // R - 1 (p.R, or 1 for CLS-only rows, cls_rows.h).
+// LN_FUSE_RSUM: the steps whose output the next MEAN sums (the residual ADD,
+// the SQD) store their row sums (NPU_EW_RSUMS), and that MEAN takes them
+// (NPU_EW_FROMRS) instead of reading the rows back (rows >= 64 bytes)
+uint32_t FuseFlags(const Plan& p, int k) {
+  if (!LN_FUSE_RSUM || p.C < 64) return 0;
+  constexpr int kThr0 = 100, kThr2 = 102;
+  if (k == -1 || k == 1) return NPU_EW_RSUMS;
+  if (k == kThr2 || (k == kThr0 && p.res)) return NPU_EW_FROMRS;
+  return 0;
+}
+
 int RunPiped(const Plan& p, const int8_t* ia, const int8_t* ib, const int8_t* gamma,
              const int8_t* beta, int8_t* y, bool down, int R) {
   const int C = p.C, cb = (C + 15) / 16;
@@ -502,7 +516,7 @@ int RunPiped(const Plan& p, const int8_t* ia, const int8_t* ib, const int8_t* ga
   bool wrote = false;
   for (int i = 0; i < T; ++i) {
     const int c = i / nst, st = i % nst, par = c & 1, k = seq[st];
-    const uint32_t ew = NPU_EW_BESIDE | NPU_EW_TSET(i & 1);
+    const uint32_t ew = NPU_EW_BESIDE | NPU_EW_TSET(i & 1) | FuseFlags(p, k);
     int r0, rt;
     rows(c, &r0, &rt);
     if (tnext <= i) { r |= table(i); tnext = i + 1; }
@@ -644,7 +658,7 @@ bool BuildProg(const Plan& p, bool down, LnProg* g) {
   int tnext = 1;
   for (int i = 0; i < T; ++i) {
     const int c = i / nst, st = i % nst, par = c & 1, k = seq[st];
-    const uint32_t ew = NPU_EW_BESIDE | NPU_EW_TSET(i & 1);
+    const uint32_t ew = NPU_EW_BESIDE | NPU_EW_TSET(i & 1) | FuseFlags(p, k);
     int r0, rt;
     rows(c, &r0, &rt);
     if (tnext <= i) { table(i); tnext = i + 1; }

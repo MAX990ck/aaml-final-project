@@ -125,6 +125,11 @@
 //                  rs2[4] = 1 with RSUM: word 0 of each row's record is
 //                  (count of the ARITH thresholds <= row sum) - 128 instead
 //                  of the sum (LayerNorm's MEAN on chip, to a row operand);
+//                  rs2[9] = 1 with rs2[3]: also each row's sum of its C
+//                  output bytes to the EW core's row-sum RAM (rows >= 64
+//                  bytes); rs2[10] = 1 with RSUM and rs2[4]: the row sums
+//                  from that RAM (an earlier EW_RUN with rs2[9]), no A reads
+//                  (LayerNorm: MEAN of the ADD / SQD just written to A);
 //                  rs2[5] = lane table set (ARITH, softmax, thresholds): an
 //                  async LOAD_A to the table (rs2[1] | rs2[2], set rs2[4])
 //                  may run beside an EW_RUN of the other set (not LUT mode)
@@ -198,6 +203,8 @@
 //          2026-12-13  RUN with drain behind checks the half capacity;
 //                      background bus error reported once; EW_RUN RSUM
 //                      through the thresholds (rs2[4]); table load base
+//          2026-12-17  EW_RUN to A rs2[9]: row sums to the EW core; RSUM
+//                      rs2[10] from them (LayerNorm MEAN without an A pass)
 //////////////////////////////////////////////////////////////////////////////////
 
 
@@ -505,6 +512,8 @@ module NPU (
     reg  [12:0]  run_abase_r;                   // RUN rs2[28:16]: A word of A[0][0]
     reg          ctoa_r;                        // the core's output goes to A now
     reg          ew_rt_r, ew_rtb_r;             // EW_RUN to A rs2[7]: row terms to R bank rs2[8]
+    reg          ew_rs_r;                       // EW_RUN to A rs2[9]: row sums to the EW row-sum RAM
+    reg          ew_frs_r;                      // EW_RUN RSUM rs2[10]: sums from the row-sum RAM
     reg          rbg_half_r, rbg_cthi_r, rbg_bank_r, rbg_rbank_r;   // its drain: half, CT slot, R bank
     reg  [31:0]  rc_addr_r;                     // the last RUN's writer: C, stride, rows, N, NB
     reg  [23:0]  rc_stride_r;                   //   (taken at its S_EXEC: the writer may
@@ -714,7 +723,13 @@ module NPU (
     reg  [7:0]   rt_m1_r;                       //          their mask (column < C)
     reg          rt_v1_r, rt_e1_r;              //          valid, the row's last write
     wire [12:0]  rt_cols = (ew_cols_r == 12'd0) ? 13'd2048 : {1'b0, ew_cols_r};
-    wire         rt_on   = ew_rt_r && ew_toa_r && toa_we;
+    wire         rt_on   = (ew_rt_r || ew_rs_r) && ew_toa_r && toa_we;
+    reg          rsw_we_r;                      // row sum to the EW row-sum RAM (rs2[9])
+    reg  [9:0]   rsw_addr_r;
+    reg  [19:0]  rsw_data_r;
+    // the row-sum stages still at work: the next EW_RUN waits in S_PREP (its
+    // flags and row count would change under them)
+    wire         rt_busy = rt_v1_r || rt_ps_r || rsw_we_r;
     wire [12:0]  rt_rem  = rt_cols - {1'b0, toa_cnt_r, 2'b00};   // columns left from this group
     wire         rt_end  = toa_we2 ? (toa_cnt_r + 10'd2 == toa_len_r) : (toa_cnt_r + 10'd1 == toa_len_r);
     // stage 2: the masked sum of the 8 bytes (a tree)
@@ -992,6 +1007,7 @@ module NPU (
         .cfg_y_cstep        (ew_yc_r),
         .cfg_y_prm          (ew_yp_r),
         .cfg_thr            (ew_thr_r),
+        .cfg_frs            (ew_frs_r),
         .cfg_tset           (ew_tset_r),
         .busy               (ew_busy),
         .done               (ew_done),
@@ -1001,6 +1017,11 @@ module NPU (
         .lut_waddr          (lut_waddr_r),
         .lut_wdata          (lut_wdata_r),
         .lut_wset           (lut_wset_r),
+
+        // Row-sum RAM (EW_RUN to A rs2[9])
+        .rs_we              (rsw_we_r),
+        .rs_waddr           (rsw_addr_r),
+        .rs_wdata           (rsw_data_r),
 
         // A buffer read port
         .a_rd_en            (ew_rd_en),
@@ -1387,7 +1408,7 @@ module NPU (
     // the drain behind (not for an EW_RUN in the background: the driver
     // keeps its output apart from the ranges it maintains)
     wire prep_hold  = async_hold || bg_hold || ewbg_hold || rbg_hold || (is_sync && any_bg) ||
-                      (is_cache && (async_busy_r || bg_r || rbg_r));
+                      (is_cache && (async_busy_r || bg_r || rbg_r)) || (ew_job && rt_busy);
     wire wait_ok  = is_load  ? (rd_seen_r && ld_idle && sk_empty) :
                     is_cache ? 1'b1 :
                     ew_job   ? (ew_seen_r && (ew_toa_job_r || ow2_seen_r)) :
@@ -1480,6 +1501,11 @@ module NPU (
             ctoa_r        <= 1'b0;
             ew_rt_r       <= 1'b0;
             ew_rtb_r      <= 1'b0;
+            ew_rs_r       <= 1'b0;
+            ew_frs_r      <= 1'b0;
+            rsw_we_r      <= 1'b0;
+            rsw_addr_r    <= 10'd0;
+            rsw_data_r    <= 20'sd0;
             rt_acc_r      <= 20'sd0;
             rt_psum_r     <= 20'sd0;
             rt_row_r      <= 10'd0;
@@ -1586,6 +1612,8 @@ module NPU (
                 ew_toa_job_r <= rs2_i[3];
                 ew_rt_r      <= rs2_i[3] && rs2_i[7];
                 ew_rtb_r     <= rs2_i[8];
+                ew_rs_r      <= rs2_i[3] && rs2_i[9];
+                ew_frs_r     <= rs2_i[10];
                 ew_thr_r     <= rs2_i[4];
                 ew_tset_r    <= rs2_i[5];
             end
@@ -1753,11 +1781,14 @@ module NPU (
                 end
             end
             // stage 3: times ob, then the R write of row rt_prow_r
+            rsw_we_r <= rt_ps_r && ew_rs_r;            // the row's sum, as it is
             if (rt_ps_r) begin
-                rt_prod_r <= rt_ob_r * rt_psum_r;
-                rt_prow_r <= rt_row_r;
-                rt_row_r  <= rt_row_r + 10'd1;
-                rt_pend_r <= 1'b1;
+                rt_prod_r  <= rt_ob_r * rt_psum_r;
+                rt_prow_r  <= rt_row_r;
+                rt_row_r   <= rt_row_r + 10'd1;
+                rt_pend_r  <= ew_rt_r;                  // R write only for row terms (rs2[7])
+                rsw_addr_r <= rt_row_r;
+                rsw_data_r <= rt_psum_r;
             end
             else if (rt_we) begin
                 rt_pend_r <= 1'b0;

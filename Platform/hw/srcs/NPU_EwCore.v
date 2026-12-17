@@ -10,7 +10,10 @@
 //   COPY  out[m][c] = x (RESHAPE / TRANSPOSE through the operand addressing)
 //   RSUM  out[m]    = sum_c x[m][c] as int32 (MEAN; the driver divides);
 //         with cfg_thr out[m] = (count of t[j] <= sum) - 128 in byte 0, t the
-//         ARITH thresholds (the row sum goes through lane 0's search)
+//         ARITH thresholds (the row sum goes through lane 0's search); with
+//         cfg_thr and cfg_frs the sums come from the row-sum RAM (rs_*: the
+//         sums of an earlier job's rows, made by the writer of an EW_RUN to
+//         A) instead of the A buffer: no A reads, one row per ~10 cycles
 //   STAT  out[m]    = {sum_c acc[mx - x], mx}, mx = max_c x[m][c]: the first
 //         half of the int8 softmax (acc = LUT words 256..511); besides, the
 //         row's {scale, shift} = GetReciprocal of the sum (NPU_SmRecip) and
@@ -107,6 +110,7 @@
 //          2026-12-13  ARITH 8 lanes, 2-cycle fetch with Y, 2-word FIFO
 //                      in / out (EW_RUN to the A buffer)
 //          2026-12-13  RSUM through the thresholds (cfg_thr)
+//          2026-12-17  row-sum RAM (rs_we) and RSUM from it (cfg_frs)
 //////////////////////////////////////////////////////////////////////////////////
 
 
@@ -133,6 +137,7 @@ module NPU_EwCore #(
   input                     cfg_y_cstep,
   input                     cfg_y_prm,          // OUT: row parameters from STAT (not Y)
   input                     cfg_thr,            // RSUM: the row sum through the thresholds
+  input                     cfg_frs,            // RSUM with cfg_thr: the sums from the row-sum RAM
   input                     cfg_tset,           // lane table set the job reads (ARITH, STAT, OUT, THR)
   output                    busy,               // a job runs
   output reg                done,               // Pulse: job finished
@@ -142,6 +147,11 @@ module NPU_EwCore #(
   input      [13:0]         lut_waddr,          // word
   input      [31:0]         lut_wdata,
   input                     lut_wset,           // lane table set the writes go to
+
+  // Row-sum RAM write (the writer's row sums of an EW_RUN to A)
+  input                     rs_we,              // write row rs_waddr's sum
+  input      [M_W-1:0]      rs_waddr,
+  input      [19:0]         rs_wdata,           // signed
 
   // A buffer read port (GemmCore, data the cycle after the address)
   output                    a_rd_en,            // read request
@@ -188,6 +198,7 @@ module NPU_EwCore #(
   reg                  xc_r, yc_r;
   reg                  yprm_r;                  // OUT: Y = row parameters of STAT
   reg                  thr_r;                   // RSUM: word 0 = count of t <= sum - 128
+  reg                  frs_r;                   // RSUM: sums from the row-sum RAM (with thr_r)
   reg                  tset_r;                  // lane table set of the job
 
   wire                 md_lut  = (mode_r == MD_LUT);
@@ -324,6 +335,38 @@ module NPU_EwCore #(
   wire signed [9:0]    s2_2 = s1_4 + s1_5,     s2_3 = s1_6 + s1_7;
   wire signed [11:0]   gsum = (s2_0 + s2_1) + (s2_2 + s2_3);
 
+  // ---------------- row-sum RAM, RSUM from it ----------------
+  // rows' sums from the writer (rs_we); RSUM with frs_r reads row fr_m_r,
+  // and the sum enters the search the cycle after (fr_v_r). A row goes when
+  // no search runs and the FIFO has room for the record being pushed and
+  // this one (so a record is out before the next search ends).
+  (* ram_style = "block" *) reg [19:0] rsram [0:PRM_D-1];
+  reg  [19:0]          fr_q_r;
+  reg  [M_W-1:0]       fr_m_r;                  // next row to read
+  reg                  fr_rd_r, fr_v_r;         // read issued / its sum on fr_q_r
+  wire                 fr_go   = job_r && frs_r && !fetch_done_r && !fr_rd_r && !fr_v_r &&
+                                 !thr_busy_r && ({1'b0, fifo_cnt} + {3'b0, emit_r} + 7'd8 <= FIFO_D);
+  wire                 fr_last = fr_go && (fr_m_r == rows_r - 1'b1);
+
+  always @(posedge clk) begin
+    if (rs_we) rsram[rs_waddr] <= rs_wdata;
+    fr_q_r <= rsram[fr_m_r];
+  end
+
+  always @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      fr_m_r  <= {M_W{1'b0}};
+      fr_rd_r <= 1'b0;
+      fr_v_r  <= 1'b0;
+    end
+    else begin
+      if (!job_r && start) fr_m_r <= {M_W{1'b0}};
+      else if (fr_rd_r)    fr_m_r <= fr_m_r + 1'b1;   // the read of fr_m_r is done
+      fr_rd_r <= fr_go;
+      fr_v_r  <= fr_rd_r;
+    end
+  end
+
   // RSUM with cfg_thr: the row sum enters lane 0's threshold search
   // (stage v_r, the 8 tree levels after it); its count is word 0
   localparam THR_N = 9;                         // v_r + 8 levels
@@ -391,6 +434,7 @@ module NPU_EwCore #(
       yc_r         <= 1'b0;
       yprm_r       <= 1'b0;
       thr_r        <= 1'b0;
+      frs_r        <= 1'b0;
       tset_r       <= 1'b0;
       fetch_done_r <= 1'b0;
     end
@@ -408,15 +452,17 @@ module NPU_EwCore #(
         yc_r         <= cfg_y_cstep;
         yprm_r       <= cfg_y_prm;
         thr_r        <= cfg_thr;
+        frs_r        <= cfg_frs && cfg_thr && (cfg_mode == MD_RSUM);
         tset_r       <= cfg_tset;
         fetch_done_r <= 1'b0;
       end
-      if (f_end) begin
+      if (f_end || fr_last) begin
         fetch_done_r <= 1'b1;
       end
       if (job_r && fetch_done_r && !nvalid_r && !cvalid_r && lk_v_r == {LK_N{1'b0}} &&
           ar_v_r == {AR_N{1'b0}} && sm_v_r == {SM_N{1'b0}} && !rc_busy &&
-          emit_r == 3'd0 && !drain_r && !red_v_r && !thr_busy_r && fifo_cnt == 0) begin
+          emit_r == 3'd0 && !drain_r && !red_v_r && !thr_busy_r && !fr_rd_r && !fr_v_r &&
+          fifo_cnt == 0) begin
         job_r <= 1'b0;
         done  <= 1'b1;
       end
@@ -432,7 +478,8 @@ module NPU_EwCore #(
   always @(*) begin
     fs_ns = fs_cs;
     case (fs_cs)
-      F_IDLE: if (!job_r && start)              fs_ns = F_X;
+      F_IDLE: if (!job_r && start && !(cfg_frs && cfg_thr && cfg_mode == MD_RSUM))
+                                                fs_ns = F_X;   // RSUM from the row sums: no fetch
       F_X:    if (rd_x && a_rd_gnt)             fs_ns = F_Y;
       F_Y:    if (need_y) begin
                 if (rd_y && a_rd_gnt)           fs_ns = F_D;
@@ -849,8 +896,8 @@ module NPU_EwCore #(
     end
   endgenerate
 
-  assign thr_go  = red_v_r && md_rsum && red_end_r && thr_r;
-  assign thr_val = acc_r + red_sum_r;
+  assign thr_go  = (red_v_r && md_rsum && red_end_r && thr_r) || fr_v_r;
+  assign thr_val = fr_v_r ? {{12{fr_q_r[19]}}, fr_q_r} : (acc_r + red_sum_r);
 
   always @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
