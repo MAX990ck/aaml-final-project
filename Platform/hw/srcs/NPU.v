@@ -318,6 +318,12 @@ module NPU (
     localparam [2:0] F3_COMP = 3'd0,
                      F3_NPU  = 3'd1;
 
+    // Array shape: ROWS k per block x 2 * PAIRS columns. A / B / C keep
+    // 16-byte words and 16-column N blocks whatever ROWS is (the sequencer
+    // walks k0 = 0, ROWS, .. over K padded to 16); PAIRS stays 8.
+    localparam integer ROWS  = 16;
+    localparam integer PAIRS = 8;
+
     localparam [6:0] C_SET_SHAPE  = 7'h00,
                      C_SET_QUANT  = 7'h01,
                      C_SET_MULT   = 7'h02,
@@ -1034,7 +1040,10 @@ module NPU (
         .r_wdata            (r_wdata)
     );
 
-    NPU_GemmCore u_core (
+    NPU_GemmCore #(
+        .ROWS               (ROWS),
+        .PAIRS              (PAIRS)
+    ) u_core (
         // Global
         .clk                (clk),
         .rst_n              (rst_n),

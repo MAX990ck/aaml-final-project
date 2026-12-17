@@ -2,21 +2,26 @@
 //////////////////////////////////////////////////////////////////////////////////
 // Module Name: NPU_GemmSeq
 // Description: Control of NPU_GemmCore for one tile set already in the buffers:
-//   C[m][n] (+)= sum_k A[m][k] * B[k][n],  m < M, k < 16 * KB, n < 16 * NB
+//   C[m][n] (+)= sum_k A[m][k] * B[k][n],  m < M, k < KPAD = 16 * KB, n < 16 * NB
+// (KB: A / B words of 16 bytes per row; the loaders pad K to KPAD with zeros)
 // then, if drain_en, the requantized int8 C row by row through the PPU. The
 // drain has its own FSM: the stream hands the finished C over to it (when
 // it is free) and ends, so the next tile set may stream while this one
 // drains (NPU_GemmCore keeps the two apart in its C halves).
 //
-// Blocks: b = nb * KB + kb (nb outer). Block b uses the 16 x 16 weight block
-// B[16kb .. 16kb+15][16nb .. 16nb+15] and streams the M rows of A[.][16kb ..].
+// Blocks (nb outer, k0 inner): block (k0, nb) uses the ROWS x 16 weight block
+// B[k0 .. k0+ROWS-1][16nb .. 16nb+15] and streams the M rows of A[.][k0 ..],
+// k0 = 0, ROWS, 2 ROWS, .. < KPAD. B row k of column block nb is B buffer row
+// nb * KPAD + k; rows k >= KPAD (ROWS not dividing KPAD) are zero (b_zero).
+// The A row of block k0 starts at byte k0 % 16 of word k0 / 16 (a_phase =
+// (k0 % 16) / 4; 0 when ROWS = 16).
 //
 //   PRELOAD FSM (weights of block pb into the PE shadow registers)
 //   | State   | Work                             | Event -> next              |
 //   |---------|----------------------------------|----------------------------|
 //   | PL_IDLE | wait until the shadow registers  | pb < blocks and (pb == 0   |
 //   |         | of the previous block are free   | or gap >= GAP) -> PL_LOAD  |
-//   | PL_LOAD | read B rows 15 .. 0 of block pb  | 16th read -> PL_FULL       |
+//   | PL_LOAD | read B rows ROWS-1 .. 0 of pb    | last read -> PL_FULL       |
 //   | PL_FULL | hold until the stream takes it   | stream starts -> PL_IDLE   |
 //
 //   STREAM FSM (rows of A through the array)
@@ -68,6 +73,8 @@
 //                      tile set)
 //          2026-12-17  take the next block on the last row (no ST_WAIT
 //                      cycle between blocks when its weights are ready)
+//          2026-12-18  blocks by (k0, nb) instead of a block number: ROWS
+//                      need not be 16 (a_phase, b_zero)
 //////////////////////////////////////////////////////////////////////////////////
 
 
@@ -101,10 +108,12 @@ module NPU_GemmSeq #(
   output reg                a_rd_en,            // read A
   output reg [A_AW-1:0]     a_rd_addr,          // m * KB + kb
   output reg                a_first,            // first row of a block
+  output reg [1:0]          a_phase,            // the row starts at byte 4 * a_phase of the word
 
   // B buffer read (one weight row)
   output reg                b_rd_en,            // read B (preload)
-  output reg [B_AW-1:0]     b_rd_addr,          // b * 16 + 15 - s
+  output reg [B_AW-1:0]     b_rd_addr,          // nb * KPAD + k0 + ROWS - 1 - s
+  output reg                b_zero,             // with b_rd_en: the row is past KPAD (weights 0)
 
   // C tag of the A row read now
   output reg                tag_valid,          // a real row
@@ -124,6 +133,8 @@ module NPU_GemmSeq #(
   output reg [Q_AW-1:0]     dr_qaddr            // nb * 4 + g
 );
   localparam GAP   = ROWS + PAIRS;              // cycles from a block's first row
+  localparam PS_W  = (ROWS <= 2) ? 1 : $clog2(ROWS);
+  localparam K_W   = KB_W + 4;                  // k0, KPAD
   localparam FLUSH = ROWS + PAIRS + 8;          // last row read -> its C write
 
   localparam [1:0] PL_IDLE = 2'd0,
@@ -150,16 +161,21 @@ module NPU_GemmSeq #(
   reg [NB_W-1:0]     nb_cnt_r;
   reg                init_r;
   reg                drain_r;
-  reg [15:0]         blocks_r;                  // NB * KB
+  reg [K_W-1:0]      kpad_r;                    // 16 * KB
 
-  // preload
-  reg [15:0]         pb_r;                      // block being / last preloaded
-  reg [3:0]          ps_r;                      // weight row step 0..15
+  // preload: block (pk0, pnb), the next one the stream takes
+  reg [K_W-1:0]      pk0_r;
+  reg [NB_W-1:0]     pnb_r;
+  reg [B_AW-1:0]     pbase_r;                   // pnb * KPAD
+  reg                pfirst_r;                  // no block taken yet
+  reg                pdone_r;                   // every block taken
+  reg [PS_W-1:0]     ps_r;                      // weight row step 0 .. ROWS-1
   reg [7:0]          gap_r;                     // cycles since the last block's first row
+  wire [K_W-1:0]     pk     = pk0_r + (ROWS - 1 - ps_r);   // the B row this step reads
+  wire               p_lastk = (pk0_r + ROWS >= kpad_r);
 
-  // stream
-  reg [15:0]         sb_r;                      // block being streamed
-  reg [KB_W-1:0]     kb_r;
+  // stream: block (k0, nb)
+  reg [K_W-1:0]      k0_r;
   reg [NB_W-1:0]     nb_r;
   reg [M_W-1:0]      m_r;
   reg [A_AW-1:0]     a_base_r;                  // abase + m * KB
@@ -184,14 +200,14 @@ module NPU_GemmSeq #(
 
   assign busy         = (st_cs != ST_IDLE);
   assign run_last_row = (st_cs == ST_RUN) && (m_r == m_cnt_r - 1'b1);
-  assign last_block   = (sb_r == blocks_r - 1'b1);
+  assign last_block   = (k0_r + ROWS >= kpad_r) && (nb_r == nb_cnt_r - 1'b1);
   assign st_take      = ((st_cs == ST_WAIT) || (run_last_row && !last_block)) && (pl_cs == PL_FULL);
   assign d_last       = (d_m_r == d_mcnt_r - 1'b1) && (d_nb_r == d_nbcnt_r - 1'b1) && (d_g_r == 2'd3);
   assign d_take       = (st_cs == ST_HAND) && (dr_cs == D_IDLE) && dr_free;
   assign d_busy       = (dr_cs == D_RUN);
   assign pl_may_load  = (st_cs != ST_IDLE) && (st_cs != ST_FLUSH) && (st_cs != ST_HAND) &&
-                        (st_cs != ST_DONE) && (pb_r < blocks_r) &&
-                        ((pb_r == 16'd0) || (gap_r >= GAP));   // gap from the previous block's first row
+                        (st_cs != ST_DONE) && !pdone_r &&
+                        (pfirst_r || (gap_r >= GAP));   // gap from the previous block's first row
 
   // ---------------- PRELOAD FSM ----------------
   always @(*) begin
@@ -202,7 +218,7 @@ module NPU_GemmSeq #(
         else             pl_ns = PL_IDLE;
       end
       PL_LOAD: begin
-        if (ps_r == 4'd15) pl_ns = PL_FULL;
+        if (ps_r == ROWS - 1) pl_ns = PL_FULL;
         else               pl_ns = PL_LOAD;
       end
       PL_FULL: begin
@@ -275,7 +291,7 @@ module NPU_GemmSeq #(
       nb_cnt_r <= {NB_W{1'b0}};
       init_r   <= 1'b0;
       drain_r  <= 1'b0;
-      blocks_r <= 16'd0;
+      kpad_r   <= {K_W{1'b0}};
       abase_r  <= {A_AW{1'b0}};
     end
     else if (st_cs == ST_IDLE && start) begin
@@ -285,18 +301,23 @@ module NPU_GemmSeq #(
       nb_cnt_r <= cfg_nb;
       init_r   <= cfg_init;
       drain_r  <= cfg_drain;
-      blocks_r <= cfg_kb * cfg_nb;
+      kpad_r   <= {cfg_kb, 4'b0000};
     end
   end
 
   // ---------------- preload counters and B reads ----------------
   always @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
-      pb_r      <= 16'd0;
-      ps_r      <= 4'd0;
+      pk0_r     <= {K_W{1'b0}};
+      pnb_r     <= {NB_W{1'b0}};
+      pbase_r   <= {B_AW{1'b0}};
+      pfirst_r  <= 1'b1;
+      pdone_r   <= 1'b0;
+      ps_r      <= {PS_W{1'b0}};
       gap_r     <= 8'd0;
       b_rd_en   <= 1'b0;
       b_rd_addr <= {B_AW{1'b0}};
+      b_zero    <= 1'b0;
     end
     else begin
       // gap: cycles since the streamed block's first row
@@ -304,20 +325,35 @@ module NPU_GemmSeq #(
       else if (gap_r != 8'hff)  gap_r <= gap_r + 8'd1;
 
       if (st_cs == ST_IDLE && start) begin
-        pb_r <= 16'd0;
+        pk0_r    <= {K_W{1'b0}};
+        pnb_r    <= {NB_W{1'b0}};
+        pbase_r  <= {B_AW{1'b0}};
+        pfirst_r <= 1'b1;
+        pdone_r  <= 1'b0;
       end
-      else if (st_take) begin
-        pb_r <= pb_r + 16'd1;
+      else if (st_take) begin                   // the next block to preload
+        pfirst_r <= 1'b0;
+        if (p_lastk) begin
+          pk0_r   <= {K_W{1'b0}};
+          pnb_r   <= pnb_r + 1'b1;
+          pbase_r <= pbase_r + kpad_r[B_AW-1:0];
+          if (pnb_r == nb_cnt_r - 1'b1) pdone_r <= 1'b1;
+        end
+        else begin
+          pk0_r <= pk0_r + ROWS;
+        end
       end
 
       if (pl_cs == PL_LOAD) begin
-        ps_r      <= ps_r + 4'd1;
+        ps_r      <= ps_r + 1'b1;
         b_rd_en   <= 1'b1;
-        b_rd_addr <= pb_r * 16 + (4'd15 - ps_r);   // last weight row first
+        b_rd_addr <= pbase_r + pk[B_AW-1:0];      // last weight row first
+        b_zero    <= (ROWS % 16 != 0) && (pk >= kpad_r);
       end
       else begin
-        ps_r    <= 4'd0;
+        ps_r    <= {PS_W{1'b0}};
         b_rd_en <= 1'b0;
+        b_zero  <= 1'b0;
       end
     end
   end
@@ -325,8 +361,7 @@ module NPU_GemmSeq #(
   // ---------------- stream counters, A reads, C tags ----------------
   always @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
-      sb_r      <= 16'd0;
-      kb_r      <= {KB_W{1'b0}};
+      k0_r      <= {K_W{1'b0}};
       nb_r      <= {NB_W{1'b0}};
       m_r       <= {M_W{1'b0}};
       a_base_r  <= {A_AW{1'b0}};
@@ -335,6 +370,7 @@ module NPU_GemmSeq #(
       a_rd_en   <= 1'b0;
       a_rd_addr <= {A_AW{1'b0}};
       a_first   <= 1'b0;
+      a_phase   <= 2'd0;
       tag_valid <= 1'b0;
       tag_init  <= 1'b0;
       tag_caddr <= {C_AW{1'b0}};
@@ -344,28 +380,27 @@ module NPU_GemmSeq #(
       a_first   <= 1'b0;
       tag_valid <= 1'b0;
       if (st_cs == ST_IDLE && start) begin
-        sb_r <= 16'd0;
-        kb_r <= {KB_W{1'b0}};
+        k0_r <= {K_W{1'b0}};
         nb_r <= {NB_W{1'b0}};
       end
       if (st_cs == ST_RUN) begin
         a_rd_en   <= 1'b1;
-        a_rd_addr <= a_base_r + kb_r;
+        a_rd_addr <= a_base_r + k0_r[K_W-1:4];
+        a_phase   <= k0_r[3:2];
         a_first   <= (m_r == {M_W{1'b0}});
         tag_valid <= 1'b1;
-        tag_init  <= init_r && (kb_r == {KB_W{1'b0}});
+        tag_init  <= init_r && (k0_r == {K_W{1'b0}});
         tag_caddr <= c_base_r + nb_r;
         m_r       <= m_r + 1'b1;
         a_base_r  <= a_base_r + kb_cnt_r;
         c_base_r  <= c_base_r + nb_cnt_r;
         if (run_last_row) begin
-          sb_r <= sb_r + 16'd1;
-          if (kb_r == kb_cnt_r - 1'b1) begin
-            kb_r <= {KB_W{1'b0}};
+          if (k0_r + ROWS >= kpad_r) begin
+            k0_r <= {K_W{1'b0}};
             nb_r <= nb_r + 1'b1;
           end
           else begin
-            kb_r <= kb_r + 1'b1;
+            k0_r <= k0_r + ROWS;
           end
         end
       end

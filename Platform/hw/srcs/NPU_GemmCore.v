@@ -163,7 +163,8 @@ module NPU_GemmCore #(
   // ---------------- sequencer ----------------
   wire                 seq_busy, seq_finished, seq_d_busy;
   wire                 seq_dr_free;               // the output path is empty and taken
-  wire                 a_rd_en, a_first, b_rd_en;
+  wire                 a_rd_en, a_first, b_rd_en, b_zero;
+  wire [1:0]           a_phase;                 // 0 with ROWS = 16 (K20: the A gearbox)
   wire [A_AW-1:0]      a_rd_addr;
   wire [B_AW-1:0]      b_rd_addr;
   wire                 tag_valid, tag_init;
@@ -200,8 +201,10 @@ module NPU_GemmCore #(
     .a_rd_en   (a_rd_en),
     .a_rd_addr (a_rd_addr),
     .a_first   (a_first),
+    .a_phase   (a_phase),
     .b_rd_en   (b_rd_en),
     .b_rd_addr (b_rd_addr),
+    .b_zero    (b_zero),
     .tag_valid (tag_valid),
     .tag_init  (tag_init),
     .tag_caddr (tag_caddr),
