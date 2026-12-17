@@ -7,6 +7,7 @@
 ```text
 NPU.v                         指令 decode、設定暫存器、top FSM（IDLE/PREP/SPAN/COH/EXEC/WAIT）、job 設定、CPU 回應
 ├── NPU_CmdQueue.v            指令 queue（funct3 = 3，8 筆）與目前執行的指令（c_*）
+├── NPU_JobDecode.v           目前 job 的需求（組合邏輯）：讀取 DMA 範圍與 loader 模式、拒絕與否（prep_bad）、資源表的 RS_* 遮罩
 ├── NPU_Scoreboard.v          背景工作 4 個槽位（async load、drain behind、背景 EW、背景 RUN）的資源表，一條衝突規則
 ├── NPU_ToAAddr.v             寫回 A buffer 的輸出列（EW_RUN rs2[3]、RUN rs2[10]）的位址：每列起點、列內 group、一次 1 或 2 個
 ├── NPU_RowTerm.v             EW_RUN 寫回 A 時每列的 row term（× ob → R，rs2[7]）與 row sum（→ EW row-sum RAM，rs2[9]），三級 pipeline

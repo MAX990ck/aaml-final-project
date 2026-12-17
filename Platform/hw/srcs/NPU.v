@@ -13,6 +13,7 @@
 //
 //   NPU
 //   +-- NPU_CmdQueue            u_cq      command queue (funct3 3), the command in c_*
+//   +-- NPU_JobDecode           u_jd      the job's read range, refusal, resources
 //   +-- NPU_Scoreboard          u_sb      background work slots, S_PREP hold
 //   +-- NPU_ToAAddr             u_toa     A address of output rows to A
 //   +-- NPU_RowTerm             u_rt      row terms / row sums of an EW_RUN to A
@@ -630,64 +631,70 @@ module NPU (
     wire [9:0]   toa_cnt_r;                     // groups written in the row
     wire [9:0]   toa_len_r;                     // groups per row, from the job
 
-    // rows / row length / stride of the job (combinational, from the command)
-    reg  [11:0]  j_rows, j_rows_pad, j_len;
-
-    // EW_RUN output row: C bytes, or the RSUM / STAT record (4 / 8 bytes)
-    wire [11:0]  ew_n  = (ew_mode_r == 3'd2) ? 12'd4 :
-                         (ew_mode_r == 3'd3) ? 12'd8 :
-                         (ew_cols_r == 12'd0) ? 12'd2048 : ew_cols_r;
-    wire [7:0]   ew_nb = (ew_mode_r == 3'd2 || ew_mode_r == 3'd3) ? 8'd1 : ew_cb_r;
-    reg  [9:0]   j_groups;
-    reg  [23:0]  j_stride;
-    reg  [1:0]   j_mode;
-
-    always @(*) begin
-        j_mode     = LD_A;
-        j_rows     = {2'b0, m_r};
-        j_rows_pad = {2'b0, m_r};
-        j_len      = k_r;
-        j_groups   = {kb_r, 2'b00};
-        j_stride   = ld_stride_r;
-        case (job_r)
-            C_LOAD_B: begin
-                if (c_rs2[1]) begin             // K rows of N
-                    j_mode     = LD_KXN;
-                    j_rows     = k_r;
-                    j_rows_pad = {kb_r, 4'b0000};
-                    j_len      = n_r;
-                    j_groups   = {nb_r, 2'b00};
-                end
-                else begin                      // N rows of K
-                    j_mode     = LD_NXK;
-                    j_rows     = n_r;
-                    j_rows_pad = {nb_r, 4'b0000};
-                    j_len      = k_r;
-                    j_groups   = {kb_r, 2'b00};
-                end
-            end
-            C_LOAD_Q: begin
-                j_mode     = LD_Q;
-                j_rows     = n_r;
-                j_rows_pad = n_r;
-                j_len      = 12'd4;                 // one int32 bias per channel
-                j_groups   = 10'd1;
-                j_stride   = 24'd0;
-            end
-            C_RUN: begin                        // the C range: M rows of N
-                j_rows   = {2'b0, m_r};
-                j_len    = n_r;
-                j_stride = (c_stride_r == 24'd0) ? {12'd0, n_r} : c_stride_r;
-            end
-            C_EW_RUN: begin                     // the out range: R rows of ew_n bytes
-                j_rows   = {2'b0, ew_rows_r};
-                j_len    = ew_n;
-                j_stride = (c_stride_r == 24'd0) ? {12'd0, ew_n} : c_stride_r;
-            end
-            default: begin
-            end
-        endcase
-    end
+    // the job's kind
+    wire is_load  = (job_r == C_LOAD_A) || (job_r == C_LOAD_B) || (job_r == C_LOAD_Q);
+    wire is_cache = (job_r == C_CLEAN) || (job_r == C_FLUSH);
+    wire is_sync  = (job_r == C_SYNC);
+    wire ew_job   = (job_r == C_EW_RUN);
+    // what it asks for (combinational, from the command and the settings):
+    // the read range, refused or not, its resources (resource table, below)
+    localparam integer RS_N = 21;               // NPU_JobDecode's resources
+    wire [11:0]     j_rows, j_rows_pad, j_len;
+    wire [9:0]      j_groups;
+    wire [23:0]     j_stride;
+    wire [1:0]      j_mode;
+    wire [11:0]     ew_n;                       // EW_RUN output row: bytes
+    wire [7:0]      ew_nb;                      //   A words
+    wire            run_db_now;                 // from rs2 (stable for the command):
+                                                //   run_db_r is only latched in S_PREP
+    wire            prep_bad;                   // in S_PREP: refuse the job
+    wire [RS_N-1:0] j_ex, j_rd, j_wr;           // the job in S_PREP
+    wire [RS_N-1:0] bg_ex, bg_rd;               // the drain behind, at its hand-over
+    NPU_JobDecode u_jd (
+        .is_ld_a     (job_r == C_LOAD_A),
+        .is_ld_b     (job_r == C_LOAD_B),
+        .is_ld_q     (job_r == C_LOAD_Q),
+        .is_run      (job_r == C_RUN),
+        .is_ew       (ew_job),
+        .is_ctl      (is_cache || is_sync),
+        .c_rs2       (c_rs2),
+        .m_r         (m_r),
+        .k_r         (k_r),
+        .n_r         (n_r),
+        .kb_r        (kb_r),
+        .nb_r        (nb_r),
+        .ld_stride_r (ld_stride_r),
+        .c_stride_r  (c_stride_r),
+        .ew_rows_r   (ew_rows_r),
+        .ew_cols_r   (ew_cols_r),
+        .ew_cb_r     (ew_cb_r),
+        .ew_mode_r   (ew_mode_r),
+        .shape_ok_r  (shape_ok_r),
+        .half_ok_r   (half_ok_r),
+        .q_ok_r      (q_ok_r),
+        .ew_ok_r     (ew_ok_r),
+        // the drain at the hand-over: of the RUN in the background, else of
+        // the job's RUN
+        .hd_half     (rbg_r ? rbg_half_r  : run_half_r),
+        .hd_cthi     (rbg_r ? rbg_cthi_r  : run_cthi_r),
+        .hd_bank     (rbg_r ? rbg_bank_r  : run_bank_r),
+        .hd_rbank    (rbg_r ? rbg_rbank_r : run_rbank_r),
+        .j_mode      (j_mode),
+        .j_rows      (j_rows),
+        .j_rows_pad  (j_rows_pad),
+        .j_len       (j_len),
+        .j_groups    (j_groups),
+        .j_stride    (j_stride),
+        .ew_n        (ew_n),
+        .ew_nb       (ew_nb),
+        .run_db_now  (run_db_now),
+        .prep_bad    (prep_bad),
+        .j_ex        (j_ex),
+        .j_rd        (j_rd),
+        .j_wr        (j_wr),
+        .bg_ex       (bg_ex),
+        .bg_rd       (bg_rd)
+    );
 
     // bytes of the range: (rows - 1) * stride + len, or rows * len if dense
     // (from the registered job parameters: product in S_SPAN, sum in S_SPN2)
@@ -751,7 +758,6 @@ module NPU (
     wire         ew_rd_en, ew_rd_gnt;
     wire [12:0]  ew_rd_addr;
     wire [127:0] ew_rdata;
-    wire         ew_job = (job_r == C_EW_RUN);
 
     // A writes: the loader's (A buffer at a_base_r; the EW table goes to the
     // lane tables), or an EW_RUN's output (ew_toa_r) or a RUN's C rows (ctoa_r).
@@ -1307,9 +1313,6 @@ module NPU (
     // ==================================================================
     // Top FSM
     // ==================================================================
-    wire is_load  = (job_r == C_LOAD_A) || (job_r == C_LOAD_B) || (job_r == C_LOAD_Q);
-    wire is_cache = (job_r == C_CLEAN) || (job_r == C_FLUSH);
-    wire is_sync  = (job_r == C_SYNC);
     // the address of the output rows to A (toa_we, above): from the job's
     // rs1 (first A word, A words per row) at S_EXEC of an EW_RUN, or of a
     // RUN with rs2[10]; groups in order m, g, w
@@ -1353,122 +1356,11 @@ module NPU (
         .rs_data  (rsw_data_r)
     );
     wire coh_need = job_coh_r && (coh_bytes_r != 32'd0);
-    // in S_PREP: refuse the job; a RUN with drain behind needs the shape to
-    // fit half a C (M * NB <= 512) and half a Q (NB <= 64). From rs2 (stable
-    // for the command): run_db_r is only latched in S_PREP.
-    wire run_db_now = (job_r == C_RUN) && c_rs2[4] && (c_rs2[2:1] == 2'b11);
-    // R bank 1 (LOAD_A rs2[3], RUN rs2[8]) holds rows 512.. of bank 0: M <= 512
-    wire rbank_bad = (m_r > 10'd512) &&
-                     (((job_r == C_LOAD_A) && !c_rs2[1] && c_rs2[3]) || ((job_r == C_RUN) && c_rs2[8]));
-    // the same for an EW_RUN's row terms (to A, rs2[7]; R bank rs2[8]) of its rows
-    wire ew_rbank_bad = (ew_rows_r > 10'd512) && c_rs2[3] && c_rs2[7] && c_rs2[8];
-    wire run_toa_bad = (job_r == C_RUN) && c_rs2[10] && (c_rs2[4] || !c_rs2[2]);
-    // per-channel quantization is gone: LOAD_Q records, or a drain after a
-    // SET_QUANT without rs2[0]
-    wire q_bad = ((job_r == C_LOAD_Q) && !c_rs2[1]) || ((job_r == C_RUN) && c_rs2[2] && !q_ok_r);
-    // Q half h holds channels 1024 h ..: half 1 takes N <= 1024 (LOAD_Q, and a
-    // drain that reads it); with N > 1024 half 0 spans both halves
-    wire q_big   = (n_r > 12'd1024);
-    wire qhalf_bad = q_big && (((job_r == C_LOAD_Q) && c_rs2[3]) || ((job_r == C_RUN) && c_rs2[2] && c_rs2[5]));
-    wire prep_bad = ew_job ? (!ew_ok_r || ew_rbank_bad) : run_toa_bad || q_bad || qhalf_bad ||
-                    ((!is_cache && !is_sync && !shape_ok_r) || (run_db_now && !half_ok_r) || rbank_bad);
     // ---------------- resource table (S_PREP hold) ----------------
     // A job may start while background work runs (an async load, a drain
-    // behind) unless they collide on a resource: the job writes what the
-    // background reads or writes, reads what it writes, or both need the
-    // same unit. Units (exclusive): the reader / loader, GemmCore compute,
-    // EwCore, OutWriter. State: the A buffer words (one bit: an async LOAD_A
-    // writes them; a job with rs2[2] "beside" promises other words), B bank
-    // b, CT slot s, C half h, Q half h, R bank r (both for M > 512), lane
-    // table set t. Cache commands wait for all background work.
-    localparam integer RS_LDR = 0, RS_CORE = 1, RS_EWC = 2, RS_WR = 3, RS_A = 4,
-                       RS_BB = 5, RS_CT = 7, RS_CH = 11, RS_QH = 13, RS_RB = 15,
-                       RS_TS = 17, RS_WR2 = 19, RS_TOA = 20, RS_N = 21;
-    reg  [RS_N-1:0] j_ex, j_rd, j_wr;                // the job in S_PREP
-    reg  [RS_N-1:0] bg_ex, bg_rd;                    // the drain behind, at its hand-over
-    wire            m_big = (m_r > 10'd512);         // R rows in both banks
-
-    always @(*) begin
-        j_ex = {RS_N{1'b0}};
-        j_rd = {RS_N{1'b0}};
-        j_wr = {RS_N{1'b0}};
-        case (job_r)
-            C_LOAD_A: begin
-                j_ex[RS_LDR] = 1'b1;
-                if (c_rs2[1]) begin                  // the EW table
-                    j_wr[RS_TS + c_rs2[4]] = 1'b1;
-                end
-                else begin
-                    if (!c_rs2[5]) j_wr[RS_A] = 1'b1;   // rs2[5]: other words than the jobs beside
-                    j_wr[RS_RB + c_rs2[3]] = 1'b1;
-                    if (m_big) j_wr[RS_RB + 1] = 1'b1;
-                end
-            end
-            C_LOAD_B: begin
-                j_ex[RS_LDR]                     = 1'b1;
-                j_wr[RS_BB + c_rs2[3]]           = 1'b1;
-                j_wr[RS_CT + {c_rs2[4], c_rs2[3]}] = 1'b1;
-            end
-            C_LOAD_Q: begin
-                j_ex[RS_LDR]           = 1'b1;
-                j_wr[RS_QH + c_rs2[3]] = 1'b1;
-                if (q_big) j_wr[RS_QH + 1] = 1'b1;
-            end
-            C_RUN: begin
-                j_ex[RS_CORE]          = 1'b1;
-                j_rd[RS_A]             = 1'b1;
-                j_rd[RS_BB + c_rs2[3]] = 1'b1;
-                if (run_db_now) j_wr[RS_CH + c_rs2[5]] = 1'b1;
-                else            j_wr[RS_CH +: 2]       = 2'b11;
-                if (c_rs2[10]) begin                 // C rows to A: the A writer
-                    j_ex[RS_TOA] = 1'b1;
-                    j_wr[RS_A]   = 1'b1;
-                end
-                if (c_rs2[2]) begin                  // its drain reads Q, CT, R
-                    j_rd[RS_QH + c_rs2[5]]             = 1'b1;
-                    if (q_big) j_rd[RS_QH + 1]         = 1'b1;
-                    j_rd[RS_CT + {c_rs2[6], c_rs2[3]}] = 1'b1;
-                    j_rd[RS_RB + c_rs2[8]]             = 1'b1;
-                    if (m_big) j_rd[RS_RB + 1]         = 1'b1;
-                    if (!run_db_now && !c_rs2[10]) j_ex[RS_WR] = 1'b1;   // behind: taken at the hand-over
-                end
-            end
-            C_EW_RUN: begin
-                j_ex[RS_EWC] = 1'b1;
-                if (!c_rs2[2]) begin                 // not beside: all of A
-                    j_rd[RS_A] = 1'b1;
-                    if (c_rs2[3]) j_wr[RS_A] = 1'b1;
-                end
-                j_rd[RS_TS + c_rs2[5]] = 1'b1;
-                if (!c_rs2[3]) j_ex[RS_WR2] = 1'b1;   // its own row writer (u_ow2)
-                else           j_ex[RS_TOA] = 1'b1;   // the A writer
-                if (c_rs2[3] && c_rs2[7]) begin       // row terms
-                    j_wr[RS_RB + c_rs2[8]] = 1'b1;
-                    if (ew_rows_r > 10'd512) j_wr[RS_RB + 1] = 1'b1;
-                end
-            end
-            default: ;
-        endcase
-        // the drain behind (taken at the hand-over, below: of the RUN in the
-        // background, else of the job's RUN): the writer; reads its C half,
-        // Q half, CT slot and R bank
-        bg_ex = {RS_N{1'b0}};
-        bg_rd = {RS_N{1'b0}};
-        bg_ex[RS_WR] = 1'b1;
-        if (rbg_r) begin
-            bg_rd[RS_CH + rbg_half_r]                = 1'b1;
-            bg_rd[RS_QH + rbg_half_r]                = 1'b1;
-            bg_rd[RS_CT + {rbg_cthi_r, rbg_bank_r}]  = 1'b1;
-            bg_rd[RS_RB + rbg_rbank_r]               = 1'b1;
-        end
-        else begin
-            bg_rd[RS_CH + run_half_r]                = 1'b1;
-            bg_rd[RS_QH + run_half_r]                = 1'b1;
-            bg_rd[RS_CT + {run_cthi_r, run_bank_r}]  = 1'b1;
-            bg_rd[RS_RB + run_rbank_r]               = 1'b1;
-        end
-    end
-
+    // behind) unless they collide on a resource (NPU_JobDecode): the job
+    // writes what the background reads or writes, reads what it writes, or
+    // both need the same unit. Cache commands wait for all background work.
     // background work slots: 0 the async load, 1 the drain behind, 2 the
     // EW_RUN in the background, 3 the RUN in the background
     localparam integer SB_AS = 0, SB_BG = 1, SB_EW = 2, SB_RB = 3, SB_N = 4;
