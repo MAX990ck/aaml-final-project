@@ -58,6 +58,7 @@
 #include "data_move_npu.h"
 #include "elementwise_lut.h"
 #include "fc_npu.h"
+#include "attn_fuse.h"
 #include "graph_fuse.h"
 #include "npu_final.h"
 #include "tensorflow/lite/micro/kernels/kernel_util.h"
@@ -89,7 +90,7 @@ struct LnProg {
 // pattern tensors
 enum { kX = 0, kM, kD, kV, kV2, kR, kG, kP, kQ, kS, kY, kEps, kGamma, kBeta, kTensors };
 // A buffer places
-enum { kR1 = 0, kR2, kMRow, kRRow, kGCol, kBCol, kNoPlace };
+enum { kR1 = 0, kR2, kMRow, kRRow, kGCol, kBCol, kACol, kNoPlace };   // kACol: a row input (row programs)
 
 struct Plan {
   const TfLiteNode* start;      // the node whose Eval runs it (key): the
@@ -119,7 +120,11 @@ struct Plan {
   int32_t* blk5;                // step 5's ARITH block over v
   EwNodeInfo ew5v;
   bool piped;                   // onchip and every step an ARITH block: RunPiped
-  LnProg prog[2];               // its program, chunks upward / downward (LN_PREPLAN)
+  // a residual input that may come as one row (attn_fuse.h AttnConstClaim:
+  // a constant attention's output projection), or -1; the row programs
+  // read it as a column operand (ACOL) and do not load it
+  int rowt;
+  LnProg prog[4];               // its programs: [down + 2 * row] (LN_PREPLAN)
 };
 
 constexpr int kMaxPlans = 32;
@@ -143,6 +148,11 @@ int Place(const Plan& p, int tensor) {
   if (tensor == p.t[kGamma]) return kGCol;
   if (tensor == p.t[kBeta]) return kBCol;
   return kNoPlace;
+}
+
+// Place, with tensor p.rowt in ACOL (row: its row program)
+int PlaceR(const Plan& p, int tensor, bool row) {
+  return (row && tensor == p.rowt) ? kACol : Place(p, tensor);
 }
 
 // operand mode each place holds
@@ -438,14 +448,14 @@ uint32_t FuseFlags(const Plan& p, int k) {
 }
 
 int RunPiped(const Plan& p, const int8_t* ia, const int8_t* ib, const int8_t* gamma,
-             const int8_t* beta, int8_t* y, bool down, int R) {
+             const int8_t* beta, int8_t* y, bool down, int R, bool row) {
   const int C = p.C, cb = (C + 15) / 16;
-  const int rmax = (NPU_A_WORDS - 2 * cb) / (4 * cb + 2);
+  const int rmax = (NPU_A_WORDS - (row ? 3 : 2) * cb) / (4 * cb + 2);
   if (rmax < 1) return 0;
   const int nch = (R + rmax - 1) / rmax;
   const int rc = (R + nch - 1) / nch;
   const int b1[2] = {0, 2 * rc * cb}, b2[2] = {rc * cb, 3 * rc * cb};
-  const int bm = 4 * rc * cb, br = bm + rc, bg = br + rc, bb = bg + cb;
+  const int bm = 4 * rc * cb, br = bm + rc, bg = br + rc, bb = bg + cb, ba = bb + cb;
   auto base = [&](int place, int par) {
     switch (place) {
       case kR1: return b1[par];
@@ -453,9 +463,12 @@ int RunPiped(const Plan& p, const int8_t* ia, const int8_t* ib, const int8_t* ga
       case kMRow: return bm;
       case kRRow: return br;
       case kGCol: return bg;
+      case kACol: return ba;
       default: return bb;
     }
   };
+  // the residual input that is a row (row programs): 0 a, 1 b, -1 none
+  const int rsrc = !row ? -1 : p.rowt == p.ta ? 0 : 1;
   // the steps of a chunk: binary node k (-1: residual ADD), or the row
   // parameters (kThr0: m to MROW, kThr2: v to RROW)
   constexpr int kThr0 = 100, kThr2 = 102;
@@ -502,13 +515,14 @@ int RunPiped(const Plan& p, const int8_t* ia, const int8_t* ib, const int8_t* ga
     const int h = p.res ? j % 2 : j, src = p.res ? j / 2 : 0;
     int h0 = h ? half : 0, hn = h ? rt - half : half;
     if (LN_RES3 && src) h0 = 0, hn = rt;
-    if (hn < 1) return 0;
+    if (hn < 1 || src == rsrc) return 0;
     const int8_t* in = src ? ib : ia;
     const int dst = (src ? b2 : b1)[c & 1] + h0 * cb;
     return npu::LoadA(in + (r0 + h0) * C, hn, C, 0, dst, flags);
   };
 
   uint32_t r = npu::LoadA(gamma, 1, C, 0, bg) | npu::LoadA(beta, 1, C, 0, bb);
+  if (rsrc >= 0) r |= npu::LoadA(rsrc ? ib : ia, 1, C, 0, ba);   // the row, once
   for (int j = 0; j < nld; ++j) r |= load(0, j, 0);
   if (r != 0) return 0;
   r = table(0);
@@ -538,7 +552,7 @@ int RunPiped(const Plan& p, const int8_t* ia, const int8_t* ib, const int8_t* ga
       const TfLiteNode* nd = k < 0 ? p.add : p.node[k];
       const int in1 = nd->inputs->data[0], in2 = nd->inputs->data[1];
       const int xt = e.swap ? in2 : in1, yt = e.swap ? in1 : in2;
-      const int xp = Place(p, xt), yp = Place(p, yt);
+      const int xp = PlaceR(p, xt, row), yp = PlaceR(p, yt, row);
       const uint32_t mode = (uint32_t)e.arith_mode;
       if (k == 9) {
         if (r != 0) return wrote ? -1 : 0;
@@ -564,16 +578,16 @@ int RunPiped(const Plan& p, const int8_t* ia, const int8_t* ib, const int8_t* ga
 // RunPiped's calls as a program (LnProg; the same steps, loads and tables in
 // the same order, so the NPU sees the same commands). False: none (RunPiped
 // returns 0 there too).
-bool BuildProg(const Plan& p, bool down, LnProg* g) {
+bool BuildProg(const Plan& p, bool down, bool row, LnProg* g) {
   g->n = 0;
   g->op = nullptr;
   const int R = p.R, C = p.C, cb = (C + 15) / 16;
-  const int rmax = (NPU_A_WORDS - 2 * cb) / (4 * cb + 2);
+  const int rmax = (NPU_A_WORDS - (row ? 3 : 2) * cb) / (4 * cb + 2);
   if (rmax < 1) return false;
   const int nch = (R + rmax - 1) / rmax;
   const int rc = (R + nch - 1) / nch;
   const int b1[2] = {0, 2 * rc * cb}, b2[2] = {rc * cb, 3 * rc * cb};
-  const int bm = 4 * rc * cb, br = bm + rc, bg = br + rc, bb = bg + cb;
+  const int bm = 4 * rc * cb, br = bm + rc, bg = br + rc, bb = bg + cb, ba = bb + cb;
   auto base = [&](int place, int par) {
     switch (place) {
       case kR1: return b1[par];
@@ -581,9 +595,12 @@ bool BuildProg(const Plan& p, bool down, LnProg* g) {
       case kMRow: return bm;
       case kRRow: return br;
       case kGCol: return bg;
+      case kACol: return ba;
       default: return bb;
     }
   };
+  // the residual input that is a row (row programs): 0 a, 1 b, -1 none
+  const int rsrc = !row ? -1 : p.rowt == p.ta ? 0 : 1;
   constexpr int kThr0 = 100, kThr2 = 102;
   int seq[10], nst = 0;
   if (p.res) seq[nst++] = -1;
@@ -646,12 +663,13 @@ bool BuildProg(const Plan& p, bool down, LnProg* g) {
     const int h = p.res ? j % 2 : j, src = p.res ? j / 2 : 0;
     int h0 = h ? half : 0, hn = h ? rt - half : half;
     if (LN_RES3 && src) h0 = 0, hn = rt;
-    if (hn < 1) return;
+    if (hn < 1 || src == rsrc) return;
     load_a(src ? kPb : kPa, (r0 + h0) * C, hn, C, (src ? b2 : b1)[c & 1] + h0 * cb, flags);
   };
 
   load_a(kPGamma, 0, 1, C, bg, 0);
   load_a(kPBeta, 0, 1, C, bb, 0);
+  if (rsrc >= 0) load_a(rsrc ? kPb : kPa, 0, 1, C, ba, 0);
   for (int j = 0; j < nld; ++j) load(0, j, 0);
   chk = 1;
   table(0);
@@ -683,7 +701,7 @@ bool BuildProg(const Plan& p, bool down, LnProg* g) {
       const TfLiteNode* nd = k < 0 ? p.add : p.node[k];
       const int in1 = nd->inputs->data[0], in2 = nd->inputs->data[1];
       const int xt = e.swap ? in2 : in1, yt = e.swap ? in1 : in2;
-      const int xp = Place(p, xt), yp = Place(p, yt);
+      const int xp = PlaceR(p, xt, row), yp = PlaceR(p, yt, row);
       if (k == 9) chk = 2;
       uint32_t* v = put(k == 9 ? kOpEw : kOpEwToA, k == 9 ? kPY : kPAbs, nullptr,
                         k == 9 ? r0 * C : 0);
@@ -762,6 +780,10 @@ int Run(TfLiteContext* context, const Plan& p) {
   const int R = ClsRow0(context, p.t[kY]) ? 1 : p.R;
   const int C = p.C, cb = (C + 15) / 16;
   const uint32_t n = (uint32_t)R * (uint32_t)C;
+  // a residual input left as one row (attn_fuse.h AttnConstRow): the row
+  // programs (piped only; else it is written out first, LayerNormEval)
+  const int8_t* row = (p.res && p.rowt >= 0 && p.piped) ? AttnConstRow(p.rowt) : nullptr;
+  if (row != nullptr) (p.rowt == p.ta ? ia : ib) = row;
 
   const int rmax = (NPU_A_WORDS - 2 * cb) / (2 * cb + 2);
   const int nch = (R + rmax - 1) / rmax;
@@ -778,24 +800,26 @@ int Run(TfLiteContext* context, const Plan& p) {
   // starts at or below every input it overlaps, downward when above every one
   bool up_ok = true, down_ok = true;
   for (const int8_t* in : {ia, ib}) {
-    if (in == nullptr || !(y < in + n && in < y + n)) continue;
+    if (in == nullptr || in == row || !(y < in + n && in < y + n)) continue;
     if (y > in) up_ok = false;
     if (y < in) down_ok = false;
   }
   if (!up_ok && !down_ok) return 0;
   const bool down = !up_ok;
-  npu::CacheClean(ia, n);
-  if (ib) npu::CacheClean(ib, n);
+  npu::CacheClean(ia, ia == row ? (uint32_t)C : n);
+  if (ib) npu::CacheClean(ib, ib == row ? (uint32_t)C : n);
   npu::CacheFlush(y, n);
   if (p.piped) {
 #if LN_BPREFETCH
     FcPrefetchNext(context, p.node[kSteps - 1]);   // used at the last chunk's last step
 #endif
     // the program is for all p.R rows: fewer rows go through RunPiped
-    const LnProg& g = p.prog[down ? 1 : 0];
-    const int rr = (g.op != nullptr && R == p.R) ? RunProg(g, ia, ib, gamma, beta, y)
-                                                 : RunPiped(p, ia, ib, gamma, beta, y, down, R);
+    const LnProg& g = p.prog[(down ? 1 : 0) + (row ? 2 : 0)];
+    const int rr = (g.op != nullptr && R == p.R)
+                       ? RunProg(g, ia, ib, gamma, beta, y)
+                       : RunPiped(p, ia, ib, gamma, beta, y, down, R, row != nullptr);
     npu::SetPrefetch(nullptr);
+    if (row != nullptr && rr != 0) AttnConstTaken(p.rowt);
     return rr;
   }
   uint32_t r = npu::LoadA(gamma, 1, C, 0, base[kGCol]) | npu::LoadA(beta, 1, C, 0, base[kBCol]);
@@ -897,16 +921,24 @@ void LayerNormPrepare(TfLiteContext* context, const TfLiteNode* last_add) {
     return;
   static Plan q;
   memset(&q, 0, sizeof(q));
+  q.rowt = -1;
   q.state = Match(context, mean, &q) ? 1 : 2;
   q.start = mean;
   GraphView g;
   if (q.state == 1 && GetGraphView(context, &g) && MatchResidual(g, i - (kSteps - 1), &q))
     q.start = q.add;
   if (q.state == 1) BuildOnChip(&q);
+  // a residual input that a constant attention may leave as one row: its
+  // only reader is the ADD (node i - kSteps)
+  if (q.piped && q.res)
+    for (int t : {q.ta, q.tb})
+      if (q.rowt < 0 && OnlyReadBy(g, t, i - kSteps, i - kSteps) && AttnConstClaim(t)) q.rowt = t;
 #if LN_PREPLAN && !LN_BPREFETCH
   if (q.piped) {
-    BuildProg(q, false, &q.prog[0]);
-    BuildProg(q, true, &q.prog[1]);
+    for (int row = 0; row < (q.rowt >= 0 ? 2 : 1); ++row) {
+      BuildProg(q, false, row != 0, &q.prog[2 * row]);
+      BuildProg(q, true, row != 0, &q.prog[2 * row + 1]);
+    }
   }
 #endif
   NPU_TRACE("LN plan: %s%s%s R %d C %d\n", q.state == 1 ? "fused" : "not fused",
@@ -926,12 +958,15 @@ void LayerNormPrepare(TfLiteContext* context, const TfLiteNode* last_add) {
 }
 
 int LayerNormEval(TfLiteContext* context, TfLiteNode* start) {
-  if (!npu::EwSupported(1)) return 0;
-  const Plan* p = FindPlan(start);
-  if (p == nullptr || p->state != 1) return 0;
+  const Plan* p = npu::EwSupported(1) ? FindPlan(start) : nullptr;
+  if (p == nullptr || p->state != 1) {
+    AttnConstMaterialize();                     // a row left out: the node reads it
+    return 0;
+  }
   NPU_TRACE_CALL("LN", 1);
   const int st = Run(context, *p);
   NPU_TRACE_CALL("LN", 0);
+  if (st == 0) AttnConstMaterialize();          // run unfused: the ADD reads its inputs
   if (st == 1) {
     // the nodes after the start one
     const int first = p->res ? 0 : 1;

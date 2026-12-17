@@ -157,3 +157,23 @@ LayerNorm 在 NPU 上以 EW 步驟串成管線：residual ADD → MEAN → SQD �
 
 **修改的檔案**
 `Platform/hw/srcs/NPU.v`、`Platform/hw/srcs/NPU_EwCore.v`、`Platform/hw/srcs/README.md`、`Platform/hw/sim/tb_npu_ew.v`、`Platform/hw/sim/host_npu/npu_model.cc`、`Platform/sw/project/layer_norm_npu.cc`、`Platform/sw/project/npu_final.h`
+
+### 優化：常數 attention 層的 LayerNorm 直接讀常數列（省掉 Broadcast）
+
+**問題**
+「跳過常數 attention」（A+）在 attention 輸出每一列都相同時，只算一列，再用 Broadcast 把這一列複製成整個 M × N 張量寫回 DDR。這個張量只被後面 LayerNorm 的 residual ADD 讀一次。在 RTL 重放上，這個 Broadcast 每次花約 22k cycles。
+
+**修改內容**
+`attn_fuse.cc/.h`：Prepare 時，如果常數 attention 的輸出只被一個 LayerNorm 讀（`OnlyReadBy`），LayerNorm 會用 `AttnConstClaim` 認領它。認領後，Eval 只記下那一列（`AttnConstRow`），不做 Broadcast。如果 LayerNorm 最後沒有用到這一列，`AttnConstMaterialize` 會補做 Broadcast；做不了時改用 CPU 複製。`ATTN_CONST_ROW=0` 可關閉這個優化。
+`layer_norm_npu.cc`：管線版 LayerNorm 新增 row 模式，把這一列只載入一次到 A buffer。之後每個 chunk 的 residual ADD 都以列距 0 讀這一列，不再從 DDR 讀整個張量。
+
+**正確性**
+- host 模型：5 筆公開測資的輸出和修改前逐 byte 相同；50 筆加 40 筆隨機輸入也和 TFLM 參考實作逐 byte 相同。
+- 把沒寫出的張量故意填成 0x5a，輸出不變，確認它真的沒被讀到。
+- 強制走補做 Broadcast 的路徑，輸出也相同。
+
+**效果**
+在 RTL 重放上，受影響的 LayerNorm 從約 101.5k 降到 90.3k cycles，再加上省掉的 Broadcast（約 22k cycles）。估計 5 筆總共省約 13 ms。上板數據待補。
+
+**修改的檔案**
+`Platform/sw/project/attn_fuse.cc/.h`、`Platform/sw/project/layer_norm_npu.cc`

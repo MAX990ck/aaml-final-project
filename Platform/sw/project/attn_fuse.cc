@@ -876,6 +876,10 @@ void attn_tail_prof_print(unsigned sample) {
 #ifndef ATTN_CONST
 #define ATTN_CONST 1
 #endif
+// -DATTN_CONST_ROW=0: always broadcast (no reader takes the row)
+#ifndef ATTN_CONST_ROW
+#define ATTN_CONST_ROW 1
+#endif
 
 namespace {
 
@@ -900,6 +904,8 @@ struct ConstAttn {
   const int8_t* prow;                           // the probability row made in Prepare (a
                                                 // constant mask, mask_const.h), or null
   bool active;                                  // this Invoke: the first node skipped the rest
+  int to;                                       // the FC's output tensor
+  bool claimed;                                 // its reader takes the row (AttnConstClaim)
 };
 
 constexpr int kMaxConst = 16;
@@ -912,6 +918,16 @@ int8_t g_zrow[kMaxKeys] __attribute__((aligned(64)));
 int8_t g_prow[kMaxKeys] __attribute__((aligned(64)));      // read by the NPU
 int8_t g_crow[kMaxRow] __attribute__((aligned(64)));       // PV's row, written by the NPU
 int8_t g_orow[kMaxRow] __attribute__((aligned(64)));       // the FC's row, written by the NPU
+
+// a broadcast left out (AttnConstClaim): tensor to's M rows would each be
+// g_orow (N bytes); until the reader takes the row or it is written
+struct Pending {
+  bool on;
+  int to;
+  int8_t* out;
+  int M, N;
+};
+Pending g_pend;
 
 int Producer(const GraphView& g, int t) {
   for (int j = 0; j < g.nops; ++j) {
@@ -1103,6 +1119,8 @@ void AttnConstPrepare(TfLiteContext* context, const TfLiteNode* fo) {
   a.N = N;
   a.active = false;
   a.prow = nullptr;
+  a.to = NodeOut(fo);
+  a.claimed = false;
   int slot = -1;
   for (int k = 0; k < g_nconst; ++k)
     if (g_const[k].fo == fo) slot = k;          // a second AllocateTensors
@@ -1139,6 +1157,7 @@ int AttnConstPV(TfLiteContext* context, TfLiteNode* bmm) {
     if (g_const[k].pv == bmm && g_const[k].active) a = &g_const[k];
   if (a == nullptr) return 0;
   a->active = false;
+  AttnConstMaterialize();                       // g_orow is about to change
   tflite::MicroContext* mc = tflite::GetMicroContext(context);
   // the probability row: made in Prepare (constant mask), or z from the
   // mask, then the SOFTMAX's own tables
@@ -1186,6 +1205,16 @@ int AttnConstPV(TfLiteContext* context, TfLiteNode* bmm) {
   if (ClsRow0(context, to)) {
     // only row 0 of the output is read (cls_rows.h): no broadcast
     memcpy(out, g_orow, (size_t)a->N);
+  } else if (a->claimed) {
+    // the reader (a fused LayerNorm's residual ADD) takes the row itself
+    g_pend.on = true;
+    g_pend.to = to;
+    g_pend.out = out;
+    g_pend.M = a->M;
+    g_pend.N = a->N;
+#if NPU_HOST_MODEL
+    memset(out, 0x5a, (size_t)a->M * a->N);     // host check: nothing reads it unwritten
+#endif
   } else if (!Broadcast(g_orow, out, a->M, a->N)) {
     // on the CPU (g_orow is not in the D-cache: flushed before the FC wrote it)
     for (int r = 0; r < a->M; ++r) memcpy(out + r * a->N, g_orow, (size_t)a->N);
@@ -1193,6 +1222,34 @@ int AttnConstPV(TfLiteContext* context, TfLiteNode* bmm) {
   FuseSkipAdd(a->after, 3);
   ++g_const_runs;
   return 1;
+}
+
+bool AttnConstClaim(int tensor) {
+#if ATTN_CONST_ROW
+  for (int k = 0; k < g_nconst; ++k)
+    if (g_const[k].to == tensor && g_const[k].N <= kMaxRow) {
+      g_const[k].claimed = true;
+      return true;
+    }
+#else
+  (void)tensor;
+#endif
+  return false;
+}
+
+const int8_t* AttnConstRow(int tensor) {
+  return (g_pend.on && g_pend.to == tensor) ? g_orow : nullptr;
+}
+
+void AttnConstTaken(int tensor) {
+  if (g_pend.on && g_pend.to == tensor) g_pend.on = false;
+}
+
+void AttnConstMaterialize(void) {
+  if (!g_pend.on) return;
+  g_pend.on = false;
+  if (!Broadcast(g_orow, g_pend.out, g_pend.M, g_pend.N))
+    for (int r = 0; r < g_pend.M; ++r) memcpy(g_pend.out + r * g_pend.N, g_orow, (size_t)g_pend.N);
 }
 
 int attn_const_plans(void) { return g_nconst; }

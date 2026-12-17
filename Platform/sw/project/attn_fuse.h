@@ -52,6 +52,18 @@ bool AttnConstStart(TfLiteContext* context, const TfLiteNode* node);
 // RESHAPE and the FC after them; those three are skipped), 0 not done (the
 // probabilities were written in full: run PV as usual), -1 failed.
 int AttnConstPV(TfLiteContext* context, TfLiteNode* bmm);
+// The broadcast of the output projection's row may be left to its reader:
+// AttnConstClaim(t) in the reader's Prepare (after the attention's; the
+// caller checks it is t's only reader) returns true when t is a constant
+// attention's output (not CLS-only rows). Then, per Invoke, t is not
+// written; AttnConstRow(t) gives its row (N bytes, written by the NPU, not
+// in the D-cache) until AttnConstTaken(t) (the reader used it) or
+// AttnConstMaterialize() (writes the M rows of t now: a reader that reads
+// t itself, such as the unfused ADD).
+bool AttnConstClaim(int tensor);
+const int8_t* AttnConstRow(int tensor);
+void AttnConstTaken(int tensor);
+void AttnConstMaterialize(void);
 // Constant attentions found in Prepare / run so far (diagnostics).
 int attn_const_plans(void);
 int attn_const_count(void);
