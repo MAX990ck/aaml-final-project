@@ -1456,10 +1456,7 @@ module NPU (
                        RS_BB = 5, RS_CT = 7, RS_CH = 11, RS_QH = 13, RS_RB = 15,
                        RS_TS = 17, RS_WR2 = 19, RS_TOA = 20, RS_N = 21;
     reg  [RS_N-1:0] j_ex, j_rd, j_wr;                // the job in S_PREP
-    reg  [RS_N-1:0] as_ex_r, as_rd_r, as_wr_r;       // the async load
-    reg  [RS_N-1:0] bg_ex, bg_rd;                    // the drain behind
-    reg  [RS_N-1:0] ew_ex_r, ew_rd_r, ew_wr_r;       // the EW_RUN in the background
-    reg  [RS_N-1:0] rb_ex_r, rb_rd_r, rb_wr_r;       // the RUN in the background
+    reg  [RS_N-1:0] bg_ex, bg_rd;                    // the drain behind, at its hand-over
     wire            m_big = (m_r > 10'd512);         // R rows in both banks
 
     always @(*) begin
@@ -1518,23 +1515,55 @@ module NPU (
             end
             default: ;
         endcase
-        // the drain behind: reads its C half, Q half, CT slot, R bank; writes C
+        // the drain behind (taken at the hand-over, below: of the RUN in the
+        // background, else of the job's RUN): the writer; reads its C half,
+        // Q half, CT slot and R bank
         bg_ex = {RS_N{1'b0}};
         bg_rd = {RS_N{1'b0}};
-        bg_ex[RS_WR]               = 1'b1;
-        bg_rd[RS_CH + bg_half_r]   = 1'b1;
-        bg_rd[RS_QH + bg_half_r]   = 1'b1;
-        bg_rd[RS_CT + bg_cts_r]    = 1'b1;
-        bg_rd[RS_RB + bg_rbank_r]  = 1'b1;
+        bg_ex[RS_WR] = 1'b1;
+        if (rbg_r) begin
+            bg_rd[RS_CH + rbg_half_r]                = 1'b1;
+            bg_rd[RS_QH + rbg_half_r]                = 1'b1;
+            bg_rd[RS_CT + {rbg_cthi_r, rbg_bank_r}]  = 1'b1;
+            bg_rd[RS_RB + rbg_rbank_r]               = 1'b1;
+        end
+        else begin
+            bg_rd[RS_CH + run_half_r]                = 1'b1;
+            bg_rd[RS_QH + run_half_r]                = 1'b1;
+            bg_rd[RS_CT + {run_cthi_r, run_bank_r}]  = 1'b1;
+            bg_rd[RS_RB + run_rbank_r]               = 1'b1;
+        end
     end
 
-    wire async_hold = async_busy_r &&
-                      (|(j_ex & as_ex_r) || |(j_wr & (as_rd_r | as_wr_r)) || |(j_rd & as_wr_r));
-    wire bg_hold    = bg_r && (|(j_ex & bg_ex) || |(j_wr & bg_rd));
-    wire ewbg_hold  = ewbg_r &&
-                      (|(j_ex & ew_ex_r) || |(j_wr & (ew_rd_r | ew_wr_r)) || |(j_rd & ew_wr_r));
-    wire rbg_hold   = rbg_r &&
-                      (|(j_ex & rb_ex_r) || |(j_wr & (rb_rd_r | rb_wr_r)) || |(j_rd & rb_wr_r));
+    // background work slots: 0 the async load, 1 the drain behind, 2 the
+    // EW_RUN in the background, 3 the RUN in the background
+    localparam integer SB_AS = 0, SB_BG = 1, SB_EW = 2, SB_RB = 3, SB_N = 4;
+    wire              exec_bg  = (state_cs == S_EXEC) && async_job_r;
+    wire              bg_take  = core_hand && (rbg_r || (run_db_r && job_r == C_RUN));
+    wire [SB_N-1:0]   sb_take  = {exec_bg && !is_load && !ew_job, exec_bg && !is_load && ew_job,
+                                  bg_take, exec_bg && is_load};
+    wire [SB_N-1:0]   sb_valid = {rbg_r, ewbg_r, bg_r, async_busy_r};
+    wire [SB_N-1:0]   sb_hold;
+    NPU_Scoreboard #(
+        .RS_N   (RS_N),
+        .SLOTS  (SB_N)
+    ) u_sb (
+        .clk    (clk),
+        .rst_n  (rst_n),
+        .valid  (sb_valid),
+        .take   (sb_take),
+        .tk_ex  ({j_ex, j_ex, bg_ex, j_ex}),
+        .tk_rd  ({j_rd, j_rd, bg_rd, j_rd}),
+        .tk_wr  ({j_wr, j_wr, {RS_N{1'b0}}, j_wr}),
+        .j_ex   (j_ex),
+        .j_rd   (j_rd),
+        .j_wr   (j_wr),
+        .hold   (sb_hold)
+    );
+    wire async_hold = sb_hold[SB_AS];
+    wire bg_hold    = sb_hold[SB_BG];
+    wire ewbg_hold  = sb_hold[SB_EW];
+    wire rbg_hold   = sb_hold[SB_RB];
     wire any_bg     = async_busy_r || bg_r || ewbg_r || rbg_r;
     // SYNC waits for all background work, cache commands for the loads and
     // the drain behind (not for an EW_RUN in the background: the driver
@@ -1592,9 +1621,6 @@ module NPU (
             a_base_r      <= 13'd0;
             ld_tab_r      <= 1'b0;
             async_job_r   <= 1'b0;
-            as_ex_r       <= {RS_N{1'b0}};
-            as_rd_r       <= {RS_N{1'b0}};
-            as_wr_r       <= {RS_N{1'b0}};
             ld_tset_r     <= 1'b0;
             ew_tset_r     <= 1'b0;
             run_bank_r    <= 1'b0;
@@ -1655,9 +1681,6 @@ module NPU (
             rbg_cthi_r    <= 1'b0;
             rbg_bank_r    <= 1'b0;
             rbg_rbank_r   <= 1'b0;
-            rb_ex_r       <= {RS_N{1'b0}};
-            rb_rd_r       <= {RS_N{1'b0}};
-            rb_wr_r       <= {RS_N{1'b0}};
             rc_addr_r     <= 32'd0;
             rc_stride_r   <= 24'd0;
             rc_m_r        <= 10'd0;
@@ -1668,9 +1691,6 @@ module NPU (
             ewbg_err_r    <= 1'b0;
             ow2_start_r   <= 1'b0;
             ow2_seen_r    <= 1'b0;
-            ew_ex_r       <= {RS_N{1'b0}};
-            ew_rd_r       <= {RS_N{1'b0}};
-            ew_wr_r       <= {RS_N{1'b0}};
             span_mul_r    <= 36'd0;
             coh_start_r   <= 1'b0;
             rd_start_r    <= 1'b0;
@@ -1776,9 +1796,6 @@ module NPU (
                     if (async_job_r) begin
                         async_busy_r <= 1'b1;
                         async_rd_r   <= 1'b0;
-                        as_ex_r      <= j_ex;               // what it holds (resource table)
-                        as_rd_r      <= j_rd;
-                        as_wr_r      <= j_wr;
                     end
                 end
                 else if (ew_job) begin
@@ -1797,9 +1814,6 @@ module NPU (
                         ewbg_r     <= 1'b1;
                         ewbg_ewd_r <= 1'b0;
                         ewbg_owd_r <= ew_toa_r;
-                        ew_ex_r    <= j_ex;
-                        ew_rd_r    <= j_rd;
-                        ew_wr_r    <= j_wr;
                     end
                 end
                 else begin
@@ -1824,9 +1838,6 @@ module NPU (
                         rbg_cthi_r  <= run_cthi_r;
                         rbg_bank_r  <= run_bank_r;
                         rbg_rbank_r <= run_rbank_r;
-                        rb_ex_r     <= j_ex;
-                        rb_rd_r     <= j_rd;
-                        rb_wr_r     <= j_wr;
                     end
                 end
             end
