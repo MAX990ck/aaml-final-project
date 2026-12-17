@@ -620,12 +620,9 @@ module NPU (
     reg  [7:0]   rc_nb_r;
     reg          run_hand_r;                    // the RUN behind handed its drain over
     reg          ld_rbank_r;                    // R bank the last LOAD_A writes
-    reg          bg_rbank_r;                    // R bank of the drain behind
     reg          ld_cthi_r;                     // CT slot bit 1 of the last LOAD_B
     reg          ld_qhalf_r;                    // Q half of the LOAD_Q
     reg          bg_r;                          // a drain runs behind
-    reg          bg_half_r;                     //   its C / Q half
-    reg  [1:0]   bg_cts_r;                      //   its CT slot
     reg          bg_err_r;                      // its bus error, not yet reported
     wire [14:0]  toa_addr_r;                    // its next 4-byte group (u_toa)
     wire [9:0]   toa_cnt_r;                     // groups written in the row
@@ -1461,14 +1458,11 @@ module NPU (
             run_rbank_r   <= 1'b0;
             run_hand_r    <= 1'b0;
             ld_rbank_r    <= 1'b0;
-            bg_rbank_r    <= 1'b0;
             run_half_r    <= 1'b0;
             run_cthi_r    <= 1'b0;
             ld_cthi_r     <= 1'b0;
             ld_qhalf_r    <= 1'b0;
             bg_r          <= 1'b0;
-            bg_half_r     <= 1'b0;
-            bg_cts_r      <= 2'd0;
             bg_err_r      <= 1'b0;
             ew_start_r    <= 1'b0;
             ew_seen_r     <= 1'b0;
@@ -1657,16 +1651,10 @@ module NPU (
             if (core_hand && rbg_r) begin
                 ow_start_r <= 1'b1;
                 bg_r       <= 1'b1;
-                bg_half_r  <= rbg_half_r;
-                bg_cts_r   <= {rbg_cthi_r, rbg_bank_r};
-                bg_rbank_r <= rbg_rbank_r;
             end
             else if (core_hand && run_db_r && job_r == C_RUN) begin
                 ow_start_r <= 1'b1;
                 bg_r       <= 1'b1;
-                bg_half_r  <= run_half_r;
-                bg_cts_r   <= {run_cthi_r, run_bank_r};
-                bg_rbank_r <= run_rbank_r;
                 run_hand_r <= 1'b1;
             end
             // the RUN in the background ends at its done (two cycles after
