@@ -1276,6 +1276,8 @@ module tb_npu_ew;
     run_bg_toa(125, 125);                    // the attention tail's chain step
     run_rbg(40, 125);                        // the attention tail beside FC(V)
     run_att(125, 125, 64, 64);               // attention on chip (one head)
+    run_att(40, 40, 64, 32);                 // row terms past the row's end (C = 40, 41)
+    run_att(41, 41, 64, 32);
     u_mem.stall_pct = 20;
     run_pipe(42, 512, 5, 6);                 // LayerNorm-like chunk
     run_pipe(7, 19, 7, 5);

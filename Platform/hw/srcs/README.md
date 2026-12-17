@@ -104,6 +104,8 @@ funct3 = 0 是 COMP（回傳 rs1 + rs2 + funct7）。
 
 執行指令寫在各 testbench 檔頭。
 
-**已知限制**：EW_RUN 寫回 A 並帶 row terms（rs2[7]）時，若 ob ≠ 0，部分列長會算錯 row terms。例如 C = 40、41 錯誤，C = 32、48、64、125、128 正確（以 `tb_npu_ew` 的 `run_att` 改參數重現；ob = 0 時一律正確）。正式的 driver 只在 ob = 0 時使用這個功能（LayerNorm 的 `KeepOut` 清 R bank），ob ≠ 0 只出現在預設關閉的片上 attention（`ATTN_ON_CHIP`）。開啟它之前要先修正。
+**row terms 的列尾**：EW_RUN 寫回 A 並帶 row terms（rs2[7]）或列和（rs2[9]）時，只加總每列前 C 個 byte，padding 不算進去。原本用無號減法算「剩下幾欄」，超過列尾時會回繞，C = 40、41 這類列長會把 padding 算進去（ob ≠ 0 時 row terms 錯誤）。現在改成飽和減法，`tb_npu_ew` 的 `run_att` 測 C = 40、41、125。
+
+**table 載入不寫 R**：LOAD_A 寫查表時，loader 不再寫 R buffer。原本它和寫 A 一樣會算列和並寫 R = ob × 列和，但資源表沒有登記 R，可能蓋掉背景 drain 正在讀的 R。
 
 `tb_npu_ew` 的 att 案例原本會失敗，原因是 testbench 的參考路徑在設定 B 的列距之前就先 LOAD_B，不是硬體錯誤，已修正。

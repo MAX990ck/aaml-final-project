@@ -851,7 +851,9 @@ module NPU (
     // the row-sum stages still at work: the next EW_RUN waits in S_PREP (its
     // flags and row count would change under them)
     wire         rt_busy = rt_v1_r || rt_ps_r || rsw_we_r;
-    wire [12:0]  rt_rem  = rt_cols - {1'b0, toa_cnt_r, 2'b00};   // columns left from this group
+    wire [12:0]  rt_pos  = {1'b0, toa_cnt_r, 2'b00};             // first column of this group
+    // columns left from this group (0 past the row's end: its padding words)
+    wire [12:0]  rt_rem  = (rt_pos < rt_cols) ? rt_cols - rt_pos : 13'd0;
     wire         rt_end  = toa_we2 ? (toa_cnt_r + 10'd2 == toa_len_r) : (toa_cnt_r + 10'd1 == toa_len_r);
     // stage 2: the masked sum of the 8 bytes (a tree)
     wire signed [8:0]  rt_s0 = (rt_m1_r[0] ? $signed(rt_b1_r[ 7: 0]) : 9'sd0) + (rt_m1_r[1] ? $signed(rt_b1_r[15: 8]) : 9'sd0);
@@ -859,7 +861,10 @@ module NPU (
     wire signed [8:0]  rt_s2 = (rt_m1_r[4] ? $signed(rt_b1_r[39:32]) : 9'sd0) + (rt_m1_r[5] ? $signed(rt_b1_r[47:40]) : 9'sd0);
     wire signed [8:0]  rt_s3 = (rt_m1_r[6] ? $signed(rt_b1_r[55:48]) : 9'sd0) + (rt_m1_r[7] ? $signed(rt_b1_r[63:56]) : 9'sd0);
     wire signed [10:0] rt_add = (rt_s0 + rt_s1) + (rt_s2 + rt_s3);
-    wire         rt_we   = rt_pend_r && !r_we;                 // the loader's R writes go first
+    // the loader's row terms: only an A load has them (a table load's rows
+    // are table words; the resource table gives it no R bank)
+    wire         ld_r_we = r_we && !ld_tab_r;
+    wire         rt_we   = rt_pend_r && !ld_r_we;              // the loader's R writes go first
     wire signed [31:0] rt_wdata = rt_prod_r;
     wire         lut_we      = a_we && ld_tab_r;
     // the table writes one cycle later (a register: they fan out to every
@@ -1092,10 +1097,10 @@ module NPU (
         .ct_rdata           (ct_rdata),
 
         // R buffer (row zero-point term)
-        .r_we               (r_we || rt_we),
-        .r_waddr            (r_we ? (r_waddr | {ld_rbank_r, 9'd0})       // R bank: rows 512..
+        .r_we               (ld_r_we || rt_we),
+        .r_waddr            (ld_r_we ? (r_waddr | {ld_rbank_r, 9'd0})       // R bank: rows 512..
                                   : (rt_prow_r | {ew_rtb_r, 9'd0})),
-        .r_wdata            (r_we ? r_wdata : rt_wdata),
+        .r_wdata            (ld_r_we ? r_wdata : rt_wdata),
 
         // A buffer read by the EW core
         .ew_rd_en           (ew_rd_en),
