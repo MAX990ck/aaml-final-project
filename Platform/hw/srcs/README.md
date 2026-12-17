@@ -9,6 +9,7 @@ NPU.v                         指令 decode、設定暫存器、top FSM（IDLE/P
 ├── NPU_CmdQueue.v            指令 queue（funct3 = 3，8 筆）與目前執行的指令（c_*）
 ├── NPU_Scoreboard.v          背景工作 4 個槽位（async load、drain behind、背景 EW、背景 RUN）的資源表，一條衝突規則
 ├── NPU_ToAAddr.v             寫回 A buffer 的輸出列（EW_RUN rs2[3]、RUN rs2[10]）的位址：每列起點、列內 group、一次 1 或 2 個
+├── NPU_RowTerm.v             EW_RUN 寫回 A 時每列的 row term（× ob → R，rs2[7]）與 row sum（→ EW row-sum RAM，rs2[9]），三級 pipeline
 ├── NPU_GemmCore.v            A / B / C / Q / CT / R buffer、A gearbox（ROWS ≠ 16）、skew / deskew、C 累加、4 條 PPU、輸出 FIFO
 │   ├── NPU_GemmSeq.v         排程：preload FSM（權重進 shadow）、stream FSM、drain issue
 │   ├── NPU_PEArray.v         ROWS (k，目前 20) × 16 (n) WS 陣列，頂端打包 w1·2^16 + w0

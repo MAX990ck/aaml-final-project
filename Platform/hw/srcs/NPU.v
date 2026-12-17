@@ -15,6 +15,7 @@
 //   +-- NPU_CmdQueue            u_cq      command queue (funct3 3), the command in c_*
 //   +-- NPU_Scoreboard          u_sb      background work slots, S_PREP hold
 //   +-- NPU_ToAAddr             u_toa     A address of output rows to A
+//   +-- NPU_RowTerm             u_rt      row terms / row sums of an EW_RUN to A
 //   +-- NPU_GemmCore            u_core    A / B / C / Q / CT / R buffers,
 //   |   |                                 ROWS x 16 WS array (pack2), 4 PPU
 //   |   +-- NPU_GemmSeq, NPU_PEArray (NPU_PE), NPU_PPU
@@ -803,43 +804,18 @@ module NPU (
 
     // EW_RUN to A with rs2[7]: each row's sum of its C bytes, times ob (the
     // A-side row term, as the loader makes it), to R row m of bank rs2[8]:
-    // the rows become a GEMM A operand without a LOAD_A. Three stages: the
-    // written bytes and their column mask (rt_*1), the masked sum into the
-    // row's total (rt_acc_r; rt_psum_r at the row's end), times ob (rt_prod_r)
-    // then the R write (the loader's go first). Rows of >= 64 bytes (the
-    // driver's use: 125): a row's write is out before the next row ends.
-    reg  signed [19:0] rt_acc_r, rt_psum_r;
-    reg  signed [31:0] rt_prod_r;
-    reg  [9:0]   rt_row_r, rt_prow_r;
-    reg  signed [9:0] rt_ob_r;                  // ob at the job's start (SET_ZP may change meanwhile)
-    reg          rt_pend_r, rt_ps_r;            // a product to write / a sum to multiply
-    reg  [63:0]  rt_b1_r;                       // stage 1: the bytes written this cycle
-    reg  [7:0]   rt_m1_r;                       //          their mask (column < C)
-    reg          rt_v1_r, rt_e1_r;              //          valid, the row's last write
-    reg  [12:0]  rt_cols_r;                     // C at the job's start (a SET_EWSHAPE beside a
-                                                //   background EW_RUN changes ew_cols_r)
-    wire         rt_on   = (ew_rt_r || ew_rs_r) && ew_toa_r && toa_we;
-    reg          rsw_we_r;                      // row sum to the EW row-sum RAM (rs2[9])
-    reg  [9:0]   rsw_addr_r;
-    reg  [19:0]  rsw_data_r;
-    // the row-sum stages still at work: the next EW_RUN waits in S_PREP (its
-    // flags and row count would change under them)
-    wire         rt_busy = rt_v1_r || rt_ps_r || rsw_we_r;
-    wire [12:0]  rt_pos  = {1'b0, toa_cnt_r, 2'b00};             // first column of this group
-    // columns left from this group (0 past the row's end: its padding words)
-    wire [12:0]  rt_rem  = (rt_pos < rt_cols_r) ? rt_cols_r - rt_pos : 13'd0;
-    wire         rt_end  = toa_we2 ? (toa_cnt_r + 10'd2 == toa_len_r) : (toa_cnt_r + 10'd1 == toa_len_r);
-    // stage 2: the masked sum of the 8 bytes (a tree)
-    wire signed [8:0]  rt_s0 = (rt_m1_r[0] ? $signed(rt_b1_r[ 7: 0]) : 9'sd0) + (rt_m1_r[1] ? $signed(rt_b1_r[15: 8]) : 9'sd0);
-    wire signed [8:0]  rt_s1 = (rt_m1_r[2] ? $signed(rt_b1_r[23:16]) : 9'sd0) + (rt_m1_r[3] ? $signed(rt_b1_r[31:24]) : 9'sd0);
-    wire signed [8:0]  rt_s2 = (rt_m1_r[4] ? $signed(rt_b1_r[39:32]) : 9'sd0) + (rt_m1_r[5] ? $signed(rt_b1_r[47:40]) : 9'sd0);
-    wire signed [8:0]  rt_s3 = (rt_m1_r[6] ? $signed(rt_b1_r[55:48]) : 9'sd0) + (rt_m1_r[7] ? $signed(rt_b1_r[63:56]) : 9'sd0);
-    wire signed [10:0] rt_add = (rt_s0 + rt_s1) + (rt_s2 + rt_s3);
+    // the rows become a GEMM A operand without a LOAD_A (NPU_RowTerm u_rt,
+    // below; the loader's R writes go first)
+    wire         rt_busy;                       // the next EW_RUN waits for it in S_PREP
+    wire         rt_we;
+    wire [9:0]   rt_prow_r;                     // the R row it writes
+    wire signed [31:0] rt_wdata;
+    wire         rsw_we_r;                      // row sum to the EW row-sum RAM (rs2[9])
+    wire [9:0]   rsw_addr_r;
+    wire [19:0]  rsw_data_r;
     // the loader's row terms: only an A load has them (a table load's rows
     // are table words; the resource table gives it no R bank)
     wire         ld_r_we = r_we && !ld_tab_r;
-    wire         rt_we   = rt_pend_r && !ld_r_we;              // the loader's R writes go first
-    wire signed [31:0] rt_wdata = rt_prod_r;
     wire         lut_we      = a_we && ld_tab_r;
     // the table writes one cycle later (a register: they fan out to every
     // lane's tables); a job reads the table several cycles after its load
@@ -1350,6 +1326,32 @@ module NPU (
         .cnt_r    (toa_cnt_r),
         .len_r    (toa_len_r)
     );
+    // the row terms of an EW_RUN to A (rs2[7]; rs2[9]: the row sums too), as
+    // its rows go to A; the R write after the loader's
+    NPU_RowTerm u_rt (
+        .clk      (clk),
+        .rst_n    (rst_n),
+        .start    (state_cs == S_EXEC && !is_load && ew_job),
+        .cfg_ob   (ob_r),
+        .cfg_cols (ew_cols_r),
+        .rt_en    (ew_rt_r),
+        .rs_en    (ew_rs_r),
+        .toa      (ew_toa_r),
+        .we       (toa_we),
+        .we2      (toa_we2),
+        .cnt      (toa_cnt_r),
+        .len      (toa_len_r),
+        .data     (ew_out_data),
+        .data2    (ew_out_data2),
+        .ld_r_we  (ld_r_we),
+        .busy     (rt_busy),
+        .r_we     (rt_we),
+        .r_row    (rt_prow_r),
+        .r_wdata  (rt_wdata),
+        .rs_we    (rsw_we_r),
+        .rs_addr  (rsw_addr_r),
+        .rs_data  (rsw_data_r)
+    );
     wire coh_need = job_coh_r && (coh_bytes_r != 32'd0);
     // in S_PREP: refuse the job; a RUN with drain behind needs the shape to
     // fit half a C (M * NB <= 512) and half a Q (NB <= 64). From rs2 (stable
@@ -1588,22 +1590,6 @@ module NPU (
             ew_rtb_r      <= 1'b0;
             ew_rs_r       <= 1'b0;
             ew_frs_r      <= 1'b0;
-            rsw_we_r      <= 1'b0;
-            rsw_addr_r    <= 10'd0;
-            rsw_data_r    <= 20'sd0;
-            rt_acc_r      <= 20'sd0;
-            rt_psum_r     <= 20'sd0;
-            rt_row_r      <= 10'd0;
-            rt_prow_r     <= 10'd0;
-            rt_pend_r     <= 1'b0;
-            rt_ob_r       <= 10'sd0;
-            rt_cols_r     <= 13'd0;
-            rt_prod_r     <= 32'sd0;
-            rt_ps_r       <= 1'b0;
-            rt_b1_r       <= 64'd0;
-            rt_m1_r       <= 8'd0;
-            rt_v1_r       <= 1'b0;
-            rt_e1_r       <= 1'b0;
             rbg_half_r    <= 1'b0;
             rbg_cthi_r    <= 1'b0;
             rbg_bank_r    <= 1'b0;
@@ -1728,10 +1714,6 @@ module NPU (
                 else if (ew_job) begin
                     ew_start_r  <= 1'b1;
                     ow2_start_r <= !ew_toa_r;
-                    rt_row_r    <= 10'd0;
-                    rt_acc_r    <= 20'sd0;
-                    rt_ob_r     <= ob_r;
-                    rt_cols_r   <= (ew_cols_r == 12'd0) ? 13'd2048 : {1'b0, ew_cols_r};
                     if (async_job_r) begin       // in the background (rs2[6])
                         ewbg_r     <= 1'b1;
                         ewbg_ewd_r <= 1'b0;
@@ -1800,38 +1782,6 @@ module NPU (
             if (core_done && rbg_r)  rbg_r       <= 1'b0;
             else if (core_done)      core_seen_r <= 1'b1;
             if (core_done)           ctoa_r      <= 1'b0;   // its rows are all in A
-            // row terms of an EW_RUN to A (rs2[7]): stage 1
-            rt_v1_r <= rt_on;
-            rt_e1_r <= rt_on && rt_end;
-            if (rt_on) begin
-                rt_b1_r <= {toa_we2 ? ew_out_data2 : 32'd0, ew_out_data};
-                rt_m1_r <= {{4{toa_we2}} & {rt_rem > 13'd7, rt_rem > 13'd6, rt_rem > 13'd5, rt_rem > 13'd4},
-                            rt_rem > 13'd3, rt_rem > 13'd2, rt_rem > 13'd1, rt_rem > 13'd0};
-            end
-            // stage 2: into the row's total
-            rt_ps_r <= rt_v1_r && rt_e1_r;
-            if (rt_v1_r) begin
-                if (rt_e1_r) begin
-                    rt_psum_r <= rt_acc_r + rt_add;
-                    rt_acc_r  <= 20'sd0;
-                end
-                else begin
-                    rt_acc_r  <= rt_acc_r + rt_add;
-                end
-            end
-            // stage 3: times ob, then the R write of row rt_prow_r
-            rsw_we_r <= rt_ps_r && ew_rs_r;            // the row's sum, as it is
-            if (rt_ps_r) begin
-                rt_prod_r  <= rt_ob_r * rt_psum_r;
-                rt_prow_r  <= rt_row_r;
-                rt_row_r   <= rt_row_r + 10'd1;
-                rt_pend_r  <= ew_rt_r;                  // R write only for row terms (rs2[7])
-                rsw_addr_r <= rt_row_r;
-                rsw_data_r <= rt_psum_r;
-            end
-            else if (rt_we) begin
-                rt_pend_r <= 1'b0;
-            end
             // only the foreground EW_RUN's own (a job waiting in S_PREP behind
             // the one in the background must not see that one's done)
             if (ew_done && !ewbg_r) ew_seen_r <= 1'b1;
