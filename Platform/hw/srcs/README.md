@@ -77,7 +77,7 @@ Coherence：一段範圍不到 16 條 line 時逐條 clean / flush（約 40 cycl
 
 funct3 = 0 是 COMP（回傳 rs1 + rs2 + funct7）。
 
-**指令佇列（funct3 = 3）**：同樣的指令改用 funct3 = 3 送出時，下列指令會放進 16 筆的佇列：設定指令（00–08）、不帶 [0] 的 LOAD_A / LOAD_B / LOAD_Q / RUN，以及不做 coherence 的 EW_RUN。CPU 下一個 cycle 就能繼續（回傳 0），NPU 依序執行；佇列滿時 CPU 會等。
+**指令佇列（funct3 = 3）**：同樣的指令改用 funct3 = 3 送出時，下列指令會放進 8 筆的佇列：設定指令（00–08）、不帶 [0] 的 LOAD_A / LOAD_B / LOAD_Q / RUN，以及不做 coherence 的 EW_RUN。CPU 下一個 cycle 就能繼續（回傳 0），NPU 依序執行；佇列滿時 CPU 會等。
 - 其他指令（funct3 = 3 送出的也一樣）會等佇列清空才執行，並照常回傳結果。
 - 需要 D-cache 的工作（CLEAN、FLUSH、帶 [0] 的工作）一定直接執行，因為一致性埠只在 CPU 停在 NPU 指令上時運作（`dcache_coh_port.v`）。
 - 佇列裡第一個錯誤會被記下來，之後排隊的指令全部丟棄。SYNC 會回報這個錯誤但不清除，QDRAIN 回報並清除。

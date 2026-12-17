@@ -150,7 +150,7 @@
 //   funct3 = 3: the same commands, queued ("Command queue"): a settings
 //   command, LOAD_A / B / Q or RUN without rs2[0], or an EW_RUN without
 //   D-cache work completes for the CPU the next cycle (returns 0) and runs
-//   in order after the queued commands before it (16 deep; the CPU waits
+//   in order after the queued commands before it (8 deep; the CPU waits
 //   when it is full). Any other command waits for the queued ones, then runs
 //   as with funct3 = 1. SYNC also returns a queued command's error (it
 //   stays for QDRAIN); after an error the queued commands are dropped.
@@ -216,7 +216,7 @@
 //                      through the thresholds (rs2[4]); table load base
 //          2026-12-17  EW_RUN to A rs2[9]: row sums to the EW core; RSUM
 //                      rs2[10] from them (LayerNorm MEAN without an A pass)
-//          2026-12-17  command queue (funct3 = 3, 16 deep) and QDRAIN: the CPU
+//          2026-12-17  command queue (funct3 = 3, 16 deep, 8 since 2026-12-18) and QDRAIN: the CPU
 //                      issues the next commands while a job runs
 //////////////////////////////////////////////////////////////////////////////////
 
@@ -386,7 +386,8 @@ module NPU (
     // command (NPU_ERR / NPU_BUS) is kept; the queued commands after it are
     // dropped; SYNC returns it (it stays), QDRAIN (19, direct) returns it and
     // clears it.
-    localparam integer  QD = 16;
+    localparam integer  QB = 3;                 // depth 2^QB
+    localparam integer  QD = 1 << QB;
     localparam [2:0]    F3_QUE   = 3'd3;
     localparam [6:0]    C_QDRAIN = 7'h19;
 
@@ -398,9 +399,9 @@ module NPU (
                              (cpu_f7 == 7'h16 && (!rs2_i[0] || rs2_i[3])));
 
     reg  [70:0] q_mem [0:QD-1];                 // {funct7, rs1, rs2}
-    reg  [3:0]  q_wp_r, q_rp_r;
-    reg  [4:0]  q_n_r;
-    wire        q_empty = (q_n_r == 5'd0);
+    reg  [QB-1:0] q_wp_r, q_rp_r;
+    reg  [QB:0]   q_n_r;
+    wire        q_empty = (q_n_r == 0);
     wire        q_full  = (q_n_r == QD);
     wire [70:0] q_head  = q_mem[q_rp_r];
 
@@ -424,9 +425,9 @@ module NPU (
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            q_wp_r     <= 4'd0;
-            q_rp_r     <= 4'd0;
-            q_n_r      <= 5'd0;
+            q_wp_r     <= 0;
+            q_rp_r     <= 0;
+            q_n_r      <= 0;
             cpu_pend_r <= 1'b0;
             c_busy_r   <= 1'b0;
             c_q_r      <= 1'b0;
@@ -439,9 +440,9 @@ module NPU (
         else begin
             c_start_r  <= 1'b0;
             cpu_pend_r <= cpu_req && !q_push && !c_ld_cpu;
-            if (q_push) q_wp_r <= q_wp_r + 4'd1;
-            if (c_ld_q) q_rp_r <= q_rp_r + 4'd1;
-            q_n_r <= q_n_r + {4'd0, q_push} - {4'd0, c_ld_q};
+            if (q_push) q_wp_r <= q_wp_r + 1'b1;
+            if (c_ld_q) q_rp_r <= q_rp_r + 1'b1;
+            q_n_r <= q_n_r + {{QB{1'b0}}, q_push} - {{QB{1'b0}}, c_ld_q};
             if (c_ld_q && !q_drop) begin
                 c_f7_r    <= q_head[70:64];
                 c_rs1_r   <= q_head[63:32];

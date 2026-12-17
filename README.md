@@ -217,7 +217,7 @@ LayerNorm 的輸出 y 寫回 DDR 後，下一個 FC（Q/K/V 或 FFN Up）又用 
 
 `-DNPU_CFG_SKIP=0` 可關閉。
 
-`NPU.v`：新增 16 筆的命令佇列（funct3 = 3）。設定命令、不帶 coherence 的 LOAD_A / B / Q / RUN，以及不做 coherence 的 EW_RUN 會排進佇列，CPU 下一個 cycle 就能繼續執行；佇列滿時 CPU 才會等。
+`NPU.v`：新增命令佇列（funct3 = 3，原本 16 筆，後來改成 8 筆，見下一節）。設定命令、不帶 coherence 的 LOAD_A / B / Q / RUN，以及不做 coherence 的 EW_RUN 會排進佇列，CPU 下一個 cycle 就能繼續執行；佇列滿時 CPU 才會等。
 - 其他命令會等佇列清空才直接執行：CLEAN、FLUSH、帶 coherence 的 job，以及 PERF / STATUS / SYNC。D-cache 一致性埠只在 CPU 停在 NPU 指令上時才能運作（`dcache_coh_port.v`），所以這類命令不能讓 CPU 先跑走。
 - 錯誤處理：佇列裡的第一個錯誤會被記下來，之後排隊的命令全部丟棄。SYNC 會回報這個錯誤但不清除，新增的 QDRAIN（0x19）回報並清除。排隊的 shape 命令不合法時，由下一個 job 回報 NPU_ERR。
 - 介面：funct3 = 2 維持原本的行為；CFU 和 AXI 的 port 都沒有改。直接命令改經過命令暫存器，比原本晚 1 個 cycle 開始。
@@ -291,3 +291,16 @@ LayerNorm 排程：原本的排程已經是最好的，所以預設值不變。
 
 **修改的檔案**
 `Platform/sw/project/npu_final.h/.cc`、`Platform/sw/project/layer_norm_npu.cc`、`Platform/sw/project/fc_npu.cc`（host 模型的 FC trace 標記）、`Platform/hw/sim/host_npu/npu_model.cc`、`Platform/hw/sim/host_npu/host_ln.cc`
+
+### 時序：命令佇列由 16 筆改為 8 筆
+
+**問題**
+加入「佇列錯誤碼改 2 bit」的修正後，NPU 的路徑已經不在最差的前 10 條裡，但 placement 跟著改變，CPU 內部一條路徑（dcache FSM → tag RAM → hit → stall → 前端指令佇列的 CE）變成 WNS −0.064 ns（2 個 endpoint）。這條路徑完全在 CPU 內，不經過 NPU 的訊號；build 腳本不能改。
+
+**修改內容**
+`NPU.v`：佇列深度改為 8 筆（`QB = 3`），減少 NPU 的邏輯，讓 placement 改變。
+
+**效果**
+RTL 重放：FFN Up → Down 的 cycles 和 16 筆完全相同（1,092,040 / 1,228,616）。17 個 LN 加上後面的 FC，每筆多 256–496 cycles，可以忽略。`tb_npu`、`tb_npu_ew`、FFN 重放、錯誤注入全部通過。WNS 要上板 implementation 後確認。
+
+上一節的背景 RUN 和略過 clean A 已上板（搭配 16 筆、2 bit 錯誤碼的 bitstream）：5 筆 1038 ms（67.50 M cycles），5/5 PASS，但該 bitstream 的 WNS 是 −0.064 ns，不能使用。
