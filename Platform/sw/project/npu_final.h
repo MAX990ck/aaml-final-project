@@ -330,6 +330,8 @@ struct GemmJob {
 #define NPU_KS_K 256
 #define NPU_KS_N 128
 #define NPU_KS_REGIONS 4
+#define NPU_KS_PARTS 4      // A chunk loads in row parts (GemmKSplit)
+#define NPU_KS_LOOK 3       // parts of later chunks loaded per step
 // The shape and zero points allow the K split, and without it A would not
 // fit the A buffer (the B tiles would be read once per M chunk).
 bool KSplitOk(int M, int K, int N, int32_t ob);

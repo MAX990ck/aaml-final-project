@@ -145,18 +145,45 @@ bool GemmKSplit(const GemmJob& j) {
     s.chunk = (s.n & 1) ? nk - 1 - s.k : s.k;
     return s;
   };
+  // A regions: the chunk in each and its parts there (rows in NPU_KS_PARTS
+  // parts: an async load of a part fits beside a step's B load)
+  const int prow = CeilDiv(j.M, NPU_KS_PARTS);
+  const uint32_t all_parts = (1u << NPU_KS_PARTS) - 1u;
   int have[NPU_KS_REGIONS];
-  for (int i = 0; i < NPU_KS_REGIONS; ++i) have[i] = -1;
+  uint32_t parts[NPU_KS_REGIONS];
+  for (int i = 0; i < NPU_KS_REGIONS; ++i) { have[i] = -1; parts[i] = 0u; }
   auto shape = [&]() -> uint32_t {
     return NPU_CMD(NPU_SET_SHAPE, (uint32_t)j.M, ((uint32_t)NPU_KS_N << 16) | NPU_KS_K) |
            NPU_CMD(NPU_SET_STRIDE, 0u, (uint32_t)j.ldc);       // dense loads, C stride
   };
-  auto load_a = [&](int chunk, uint32_t fl) -> uint32_t {
+  auto has_all = [&](int chunk) { const int reg = chunk % NPU_KS_REGIONS;
+                                  return have[reg] == chunk && parts[reg] == all_parts; };
+  // the whole chunk, or (part >= 0) its rows part * prow ..
+  auto load_a = [&](int chunk, int part, uint32_t fl) -> uint32_t {
     const int reg = chunk % NPU_KS_REGIONS;
-    if (have[reg] == chunk) return 0u;
-    have[reg] = chunk;
-    return NPU_CMD(NPU_LOAD_A, (uintptr_t)(j.a + chunk * j.M * NPU_KS_K),
-                   NPU_A_BASE(reg * rw) | NPU_A_BESIDE | fl);
+    if (have[reg] != chunk) { have[reg] = chunk; parts[reg] = 0u; }
+    const uint32_t want = part < 0 ? all_parts : (1u << part);
+    if ((parts[reg] & want) == want) return 0u;
+    parts[reg] |= want;
+    if (part < 0)
+      return NPU_CMD(NPU_LOAD_A, (uintptr_t)(j.a + chunk * j.M * NPU_KS_K),
+                     NPU_A_BASE(reg * rw) | NPU_A_BESIDE | fl);
+    const int r0 = part * prow, rows = Min(prow, j.M - r0);
+    if (rows <= 0) return 0u;
+    return NPU_CMD(NPU_SET_SHAPE, (uint32_t)rows, ((uint32_t)NPU_KS_N << 16) | NPU_KS_K) |
+           NPU_CMD(NPU_LOAD_A, (uintptr_t)(j.a + chunk * j.M * NPU_KS_K + r0 * NPU_KS_K),
+                   NPU_A_BASE(reg * rw + r0 * (NPU_KS_K / 16)) | NPU_A_BESIDE | fl);
+  };
+  // the parts of `chunk` not in A yet, up to *budget of them (null: all)
+  auto load_parts = [&](int chunk, int* budget) -> uint32_t {
+    uint32_t q = 0u;
+    for (int p = 0; p < NPU_KS_PARTS && (budget == nullptr || *budget > 0); ++p) {
+      const int reg = chunk % NPU_KS_REGIONS;
+      if (have[reg] == chunk && (parts[reg] & (1u << p))) continue;
+      q |= load_a(chunk, p, NPU_A_ASYNC);
+      if (budget != nullptr) --*budget;
+    }
+    return q;
   };
   auto load_b = [&](const Step& s, int bank, uint32_t fl) -> uint32_t {
     return NPU_CMD(NPU_LOAD_B, (uintptr_t)(j.b + (s.n * nk + s.chunk) * (NPU_KS_N * NPU_KS_K)),
@@ -175,10 +202,10 @@ bool GemmKSplit(const GemmJob& j) {
   int bank = bpre ? g_bload.bank : 0;
   if (bpre) ++g_bprefetch;
   Step s = {0, 0, 0};
-  r |= load_a(s.chunk, 0u);
+  r |= load_a(s.chunk, -1, 0u);
   if (!bpre) r |= load_b(s, bank, 0u);
   for (int g = 0; g < steps && r == 0; ++g) {
-    const Step s1 = next(s), s2 = next(s1);
+    const Step s1 = next(s);
     const bool drain = s.k == nk - 1;
     if (s.k == 0) r |= NPU_CMD(NPU_LOAD_Q, (uintptr_t)(j.bias + s.n * NPU_KS_N), NPU_Q_BIAS_ONLY);
     if (drain) {
@@ -196,12 +223,29 @@ bool GemmKSplit(const GemmJob& j) {
                  (s.k == 0 ? NPU_RUN_INIT : 0u) | (drain ? NPU_RUN_DRAIN : NPU_RUN_BG) |
                      NPU_BANK(bank) | NPU_RUN_ABASE((s.chunk % NPU_KS_REGIONS) * rw));
     if (!drain) {
-      r |= load_a(s1.chunk, NPU_A_ASYNC);
       r |= load_b(s1, bank ^ 1, NPU_B_ASYNC);
-      // not over the region of this step or the next
-      const int reg = s2.chunk % NPU_KS_REGIONS;
-      if (g + 2 < steps && reg != s.chunk % NPU_KS_REGIONS && reg != s1.chunk % NPU_KS_REGIONS)
-        r |= load_a(s2.chunk, NPU_A_ASYNC);
+      r |= load_parts(s1.chunk, nullptr);        // the next step's chunk, whole
+      // then up to NPU_KS_LOOK parts of later steps' chunks, earliest first,
+      // into regions whose chunk no step before them (this one on) reads:
+      // the reader fills the steps whose A is there already
+      int budget = NPU_KS_LOOK;
+      Step t = s1;
+      for (int h = g + 2; h < steps && budget > 0; ++h) {
+        t = next(t);
+        if (has_all(t.chunk)) continue;
+        const int reg = t.chunk % NPU_KS_REGIONS;
+        bool busy = false;
+        if (have[reg] != t.chunk) {
+          Step u = s;
+          for (int i = g; i < h && !busy; ++i) {
+            busy = have[reg] == u.chunk;
+            u = next(u);
+          }
+        }
+        if (busy) break;
+        r |= load_parts(t.chunk, &budget);
+      }
+      r |= shape();                               // M rows again (cfg skip: free when unchanged)
     }
     bank ^= 1;
     s = s1;
