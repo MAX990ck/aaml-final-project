@@ -25,6 +25,9 @@
 #include "layout_fuse.h"
 #include "mask_const.h"
 #include "npu_final.h"
+#if defined(OP_PROFILE)
+#include "perf.h"
+#endif
 #include "softmax_lut.h"
 #include "softmax_lut_core.h"
 #include "tensorflow/lite/c/builtin_op_data.h"
@@ -65,6 +68,18 @@ Chain g_chain[kMaxChains];
 int g_nchain = 0;
 int g_fused = 0;
 int g_tails = 0;
+#if defined(OP_PROFILE)
+// per tail of one Invoke (OP_PROFILE): the FC's cycles, the tail steps done
+// when the FC returns (of 3 per chunk), the cycles after it, Pump calls and
+// the EW_RUNs issued inside them
+struct TailProf {
+  uint32_t pre, fc, after, steps_at_fc, steps, pumps, ew_in_pump;
+};
+TailProf g_tprof[4];
+int g_ntprof = 0;
+bool g_in_pump = false;
+uint32_t g_ew_issued = 0;
+#endif
 
 int8_t Apply(const EwNodeInfo& e, const TfLiteNode* n, int t_first, int8_t first, int8_t other) {
   return n->inputs->data[0] == t_first ? EwNodeApply(e, first, other) : EwNodeApply(e, other, first);
@@ -312,6 +327,9 @@ void TailTry(uint32_t st) {
       t.err |= npu::EwRun(NPU_EWM_OUT, rt, c.C, xb, NPU_EW_CSTEP | (uint32_t)t.cb, 0, NPU_EW_YPRM,
                           t.p + r0 * c.C, 0, bg | NPU_EW_TSET(1));
     }
+#if defined(OP_PROFILE)
+    if (go && g_in_pump) ++g_ew_issued;
+#endif
     if (go && ++t.step == 3) {
       t.step = 0;
       if (++t.ch == t.nch) t.done = true;
@@ -329,6 +347,11 @@ void TailTry(uint32_t st) {
 void Pump(void) {
   Tail& t = g_tail;
   t.noload = false;
+#if defined(OP_PROFILE)
+  if (g_ntprof < 4) ++g_tprof[g_ntprof].pumps;
+  g_in_pump = true;
+  struct Out { ~Out() { g_in_pump = false; } } out;
+#endif
   for (;;) {
     if (t.done && t.want < 0) return;
     const uint32_t st = npu::Status();
@@ -361,6 +384,9 @@ bool Clear(const void* a, size_t na, const void* b, size_t nb) {
 // 1: z, the probabilities and the FC are done (the ADDs, the SOFTMAX and the
 // FC skipped); 0: not done (the usual path); -1: the Invoke fails
 int RunTail(TfLiteContext* context, const Chain& c, const int8_t* s, const int8_t* m) {
+#if defined(OP_PROFILE)
+  const uint64_t tpe = perf_get_mcycle64();
+#endif
   tflite::MicroContext* mc = tflite::GetMicroContext(context);
   const int mm = c.s_is_x ? c.y_mode : c.x_mode;
   if (mm != npu::kEwCol && mm != npu::kEwScalar) return 0;
@@ -426,12 +452,32 @@ int RunTail(TfLiteContext* context, const Chain& c, const int8_t* s, const int8_
   TailTry(npu::Status());
   npu::g_pump = Pump;
   npu::g_pump_wait = PumpWait;
+#if defined(OP_PROFILE)
+  if (g_ntprof < 4) memset(&g_tprof[g_ntprof], 0, sizeof(TailProf));
+  g_ew_issued = 0;
+  const uint64_t tp0 = perf_get_mcycle64();
+#endif
   const TfLiteStatus fs = c.fc_reg->invoke(context, const_cast<TfLiteNode*>(c.fc));
   npu::g_pump = nullptr;
   npu::g_pump_wait = nullptr;
   t.noload = false;
+#if defined(OP_PROFILE)
+  const uint64_t tp1 = perf_get_mcycle64();
+  const uint32_t steps_fc = (uint32_t)(t.ch * 3 + t.step);
+#endif
   while (!t.done || t.want >= 0) TailTry(npu::Status());
   const uint32_t e = npu::Sync();
+#if defined(OP_PROFILE)
+  if (g_ntprof < 4) {
+    TailProf& q = g_tprof[g_ntprof++];
+    q.pre = (uint32_t)(tp0 - tpe);
+    q.fc = (uint32_t)(tp1 - tp0);
+    q.after = (uint32_t)(perf_get_mcycle64() - tp1);
+    q.steps_at_fc = steps_fc;
+    q.steps = (uint32_t)(t.nch * 3);
+    q.ew_in_pump = g_ew_issued;
+  }
+#endif
   FuseSkipAdd(&c.fc, 1);
   ++g_tails;
   if (fs != kTfLiteOk || e != 0 || t.err != 0) return -1;
@@ -439,6 +485,20 @@ int RunTail(TfLiteContext* context, const Chain& c, const int8_t* s, const int8_
 }
 
 }  // namespace
+
+void AttnTailPrepare(TfLiteContext* context, const TfLiteNode* fc) {
+  if (g_nchain == 0) return;
+  GraphView g;
+  if (!GetGraphView(context, &g)) return;
+  const int f = NodeIndex(g, fc);
+  if (f < 4) return;
+  for (int k = 0; k < g_nchain; ++k) {
+    Chain* c = &g_chain[k];
+    if (NodeIndex(g, c->mul) != f - 4) continue;   // the tail's FC is node j + 4
+    BuildTail(context, g, f - 4, c);               // its SOFTMAX (j + 3) is prepared by now
+    c->tail_state = c->tail ? 1 : 2;
+  }
+}
 
 void AttnPrepare(TfLiteContext* context, const TfLiteNode* last_add) {
   if (!npu::EwSupported(1)) return;
@@ -467,7 +527,7 @@ int AttnEval(TfLiteContext* context, TfLiteNode* mul) {
   tflite::MicroContext* mc = tflite::GetMicroContext(context);
   const int8_t* s = static_cast<const int8_t*>(mc->GetEvalTensor(c->ts)->data.data);
   const int8_t* m = static_cast<const int8_t*>(mc->GetEvalTensor(c->tm)->data.data);
-  if (c->tail_state == 0) {                     // the next nodes are prepared by now
+  if (c->tail_state == 0) {                     // not built in the FC's Prepare (AttnTailPrepare)
     GraphView g;
     const int j = GetGraphView(context, &g) ? NodeIndex(g, mul) : -1;
     if (j >= 0) BuildTail(context, g, j, c);
@@ -778,6 +838,18 @@ int attn_onchip_count(void) { return g_onchip; }
 
 int attn_fused_count(void) { return g_fused; }
 int attn_tail_count(void) { return g_tails; }
+
+#if defined(OP_PROFILE)
+void attn_tail_prof_print(unsigned sample) {
+  for (int i = 0; i < g_ntprof; ++i) {
+    const TailProf& q = g_tprof[i];
+    printf("TAILPROF,%u,%d,pre=%lu,fc=%lu,after=%lu,steps_at_fc_end=%lu/%lu,pumps=%lu,ew_in_pump=%lu\n", sample, i,
+           (unsigned long)q.pre, (unsigned long)q.fc, (unsigned long)q.after, (unsigned long)q.steps_at_fc,
+           (unsigned long)q.steps, (unsigned long)q.pumps, (unsigned long)q.ew_in_pump);
+  }
+  g_ntprof = 0;
+}
+#endif
 
 // ---------------- constant attention (A+) ----------------
 //

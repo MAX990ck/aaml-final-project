@@ -16,6 +16,9 @@
 // Called at the end of every ADD node's Prepare: when it is the last node of
 // such a chain, records the fused job for the chain's MUL.
 void AttnPrepare(TfLiteContext* context, const TfLiteNode* last_add);
+// From a FULLY_CONNECTED's Prepare: builds the tail of the chain whose MUL is
+// node fc - 4 (its SOFTMAX prepared by then), so the first Eval need not.
+void AttnTailPrepare(TfLiteContext* context, const TfLiteNode* fc);
 
 // Called by every MUL's Eval: 1 when this MUL starts a fused chain and z is
 // computed (the two ADDs are then skipped), 0 when nothing was done, -1 when
@@ -58,5 +61,8 @@ int attn_fused_count(void);
 // Of them, run with the SOFTMAX beside the next FULLY_CONNECTED (EW_RUNs in
 // the background: z stays in the A buffer, the FC overlaps the softmax).
 int attn_tail_count(void);
+#if defined(OP_PROFILE)
+void attn_tail_prof_print(unsigned sample);   // TAILPROF lines (OP_PROFILE)
+#endif
 
 #endif  // PLATFORM_SW_PROJECT_ATTN_FUSE_H_

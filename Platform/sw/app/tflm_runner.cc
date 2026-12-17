@@ -16,6 +16,7 @@
 // -DOP_PROFILE_SAMPLE=<i>: with OP_PROFILE, run only sample i.
 // OP_PROFILE also runs the CAL micro-benchmarks first (project/cal_bench.h).
 #if defined(OP_PROFILE)
+#include "attn_fuse.h"   // attn_tail_prof_print
 #include "cal_bench.h"
 #include "op_profiler.h"
 #endif
@@ -179,6 +180,7 @@ void tflm_run_inference(void) {
 #endif
 #if defined(OP_PROFILE)
     op_profiler.Print(sample_index);
+    attn_tail_prof_print((unsigned)sample_index);
 #endif
   }
 

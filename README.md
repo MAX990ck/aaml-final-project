@@ -119,3 +119,21 @@ NPU 的 GEMM 以 16×16 的權重 block 為單位計算。下一個 block 的權
 
 **修改的檔案**
 `Platform/hw/srcs/NPU_GemmSeq.v`
+
+### 優化：attention tail 的命令程式改在 Prepare 建好
+
+**問題**
+attention 的 score 鏈與 softmax（attention tail）會在 V 的 FC 背景執行，它的命令程式由 `BuildTail` 產生。原本是在第一次 Invoke 的 Eval 裡才建，所以第 0 筆推論每個 attention tail 多花約 7–8 萬 cycles，而且這段時間 NPU 閒著。逐 op profile（新增的 `TAILPROF` 計數）顯示，tail 的 EW 工作和 V 的 FC 其實已完全重疊，多出的時間全是建程式。
+
+**修改內容**
+`attn_fuse.cc/.h`：新增 `AttnTailPrepare`，在 FC 的 Prepare（`fc_npu.cc`，緊接在 `AttnConstPrepare` 之後）就對每條鏈呼叫 `BuildTail`。Eval 只負責重播；程式沒建成時照舊走原本的路徑。
+`op_profiler.cc/.h`：NPU 計數器改為印出所有 ≥ 20000 cycles 的 op（最多 128 個），不再只印前幾名。`OP_PROFILE` 版本另外印出 attention tail 的分段時間（`TAILPROF`）。
+
+**正確性**
+host 模型上 5 筆公開測資的輸出和修改前逐 byte 相同，40 筆隨機輸入和 TFLM 參考實作逐 byte 相同，在 FC 背景執行的 attention tail 仍是 10 個。上板 5 筆公開測資全部 PASS。
+
+**效果**
+第 0 筆從 14.20 M 降到 14.08 M cycles。5 筆總時間從 1084 ms 降到 1082 ms（70.48 M → 70.35 M cycles）。
+
+**修改的檔案**
+`Platform/sw/project/attn_fuse.cc/.h`、`Platform/sw/project/fc_npu.cc`、`Platform/sw/app/op_profiler.cc/.h`、`Platform/sw/app/tflm_runner.cc`

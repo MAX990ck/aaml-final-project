@@ -29,6 +29,12 @@
 #endif
 #define OP_PROFILE_MAX_TAGS 32
 #define OP_PROFILE_NPU_PC 16
+#ifndef OP_PROFILE_EV
+#define OP_PROFILE_EV 128        // NPUOP lines kept
+#endif
+#ifndef OP_PROFILE_EV_MIN
+#define OP_PROFILE_EV_MIN 20000  // cycles of an op to get an NPUOP line
+#endif
 
 class OpProfiler : public tflite::MicroProfilerInterface {
  public:
@@ -51,8 +57,11 @@ class OpProfiler : public tflite::MicroProfilerInterface {
   const char* pc_tag_[OP_PROFILE_MAX_TAGS];
   uint32_t pc_sum_[OP_PROFILE_MAX_TAGS][OP_PROFILE_NPU_PC];
   uint32_t pc_tags_ = 0;
-  // per op, the first OP_PROFILE_EV_PC events (the first layer): NPUOP lines
-  uint32_t pc_ev_[64][OP_PROFILE_NPU_PC];
+  // per op of at least OP_PROFILE_EV_MIN cycles (the first OP_PROFILE_EV of
+  // them): its counters, for the NPUOP lines
+  uint32_t ev_idx_[OP_PROFILE_EV];
+  uint32_t pc_ev_[OP_PROFILE_EV][OP_PROFILE_NPU_PC];
+  uint32_t ev_n_ = 0;
 };
 
 #endif  // PLATFORM_SW_APP_OP_PROFILER_H_

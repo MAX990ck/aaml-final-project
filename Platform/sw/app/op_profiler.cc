@@ -35,7 +35,10 @@ void OpProfiler::EndEvent(uint32_t event_handle) {
   for (uint32_t i = 0; i < OP_PROFILE_NPU_PC; ++i) {  // counter 0 first
     d[i] = npu::PerfRead(i) - pc_begin_[i];
   }
-  if (event_handle < 64) memcpy(pc_ev_[event_handle], d, sizeof(d));
+  if (cycles_[event_handle] >= OP_PROFILE_EV_MIN && ev_n_ < OP_PROFILE_EV) {
+    ev_idx_[ev_n_] = event_handle;
+    memcpy(pc_ev_[ev_n_++], d, sizeof(d));
+  }
   const char* tag = tags_[event_handle];
   uint32_t t = 0;
   while (t < pc_tags_ && !(tag && pc_tag_[t] && strcmp(tag, pc_tag_[t]) == 0)) ++t;
@@ -52,6 +55,7 @@ void OpProfiler::Reset() {
   count_ = 0;
   dropped_ = 0;
   pc_tags_ = 0;
+  ev_n_ = 0;
 }
 
 uint64_t OpProfiler::TotalCycles() const {
@@ -107,11 +111,12 @@ void OpProfiler::Print(size_t sample_index) const {
     }
     putchar('\n');
   }
-  // the first layer's longer ops, one by one
-  for (uint32_t e = 0; e < count_ && e < 64; ++e) {
-    if (cycles_[e] < 20000 || pc_ev_[e][0] == 0) continue;
+  // the longer ops, one by one (those with NPU commands)
+  for (uint32_t j = 0; j < ev_n_; ++j) {
+    const uint32_t e = ev_idx_[j];
+    if (pc_ev_[j][0] == 0) continue;
     printf("NPUOP,%u,%u,%s", s, (unsigned)e, tags_[e] ? tags_[e] : "?");
-    for (uint32_t i = 0; i < OP_PROFILE_NPU_PC; ++i) printf(",%lu", (unsigned long)pc_ev_[e][i]);
+    for (uint32_t i = 0; i < OP_PROFILE_NPU_PC; ++i) printf(",%lu", (unsigned long)pc_ev_[j][i]);
     putchar('\n');
   }
   printf("NPUTOTAL,%u", s);

@@ -87,6 +87,7 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
   micro_context->DeallocateTempTfLiteTensor(output);
   MaskConstBuild(context);                       // constant mask chains (mask_const.h), once
   AttnConstPrepare(context, node);               // the output projection of a constant attention?
+  AttnTailPrepare(context, node);                // the V projection beside an attention tail?
   // CLS-only rows (cls_rows.h): the analysis after the last FC's Prepare
   // (the LayerNorms before it are prepared then), not at the first Eval
   GraphView g;
