@@ -175,8 +175,9 @@
 //   |----------|---------------------------------------|------------------------|
 //   | S_IDLE   | accept a command; settings complete   | job -> S_PREP          |
 //   | S_PREP   | job parameters; wait for an async     | illegal -> S_IDLE      |
-//   |          | load (but a RUN on the other bank /   | else -> S_SPAN         |
-//   |          | an EW_RUN with rs2[2])                |                        |
+//   |          | load (but a RUN on the other bank /   | cache -> S_COH         |
+//   |          | an EW_RUN with rs2[2])                | D-cache work -> S_SPAN |
+//   |          |                                       | else -> S_EXEC         |
 //   | S_SPAN   | coherence range: multiply             | -> S_SPN2              |
 //   | S_SPN2   | coherence range: add                  | -> S_COH               |
 //   | S_COH    | range clean (loads) / flush (RUN)     | done or no flag ->     |
@@ -1353,6 +1354,10 @@ module NPU (
         .rs_addr  (rsw_addr_r),
         .rs_data  (rsw_data_r)
     );
+    // the job asks for D-cache work (latched in job_coh_r); a job without
+    // goes from S_PREP straight to S_EXEC (S_SPAN .. S_COH only compute and
+    // maintain its range)
+    wire j_coh    = is_cache ? 1'b1 : (ew_job && c_rs2[3]) ? 1'b0 : c_rs2[0];
     wire coh_need = job_coh_r && (coh_bytes_r != 32'd0);
     // ---------------- resource table (S_PREP hold) ----------------
     // A job may start while background work runs (an async load, a drain
@@ -1419,7 +1424,9 @@ module NPU (
         state_ns = state_cs;
         case (state_cs)
             S_IDLE: if (cmd_job)                              state_ns = S_PREP;
-            S_PREP: if (!prep_hold)                           state_ns = (prep_bad || is_sync) ? S_IDLE : S_SPAN;
+            S_PREP: if (!prep_hold)                           state_ns = (prep_bad || is_sync) ? S_IDLE :
+                                                                         is_cache ? S_COH :      // the byte count is rs2
+                                                                         j_coh    ? S_SPAN : S_EXEC;
             S_SPAN:                                           state_ns = S_SPN2;
             S_SPN2:                                           state_ns = S_COH;
             S_COH:  if (!coh_need || coh_done)                state_ns = is_cache ? S_IDLE : S_EXEC;
@@ -1524,8 +1531,7 @@ module NPU (
             end
 
             if (state_cs == S_PREP) begin
-                job_coh_r     <= ((job_r == C_CLEAN) || (job_r == C_FLUSH)) ? 1'b1 :
-                                 (job_r == C_EW_RUN && c_rs2[3]) ? 1'b0 : c_rs2[0];
+                job_coh_r     <= j_coh;
                 ld_mode_r     <= j_mode;
                 rd_rows_r     <= j_rows;
                 rd_rows_pad_r <= j_rows_pad;
