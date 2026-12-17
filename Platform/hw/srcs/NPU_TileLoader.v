@@ -205,7 +205,10 @@ module NPU_TileLoader #(
         // ---- row sums (A, B_NXK) ----
         if (g_row_last) begin
           acc_r    <= 32'sd0;
-          rs_v_r   <= !g_pad_row && (mode_r == MODE_A || mode_r == MODE_NXK);
+          // B_NXK: the padded rows too (the reader gives them zeros), so the
+          // padded channels' CT is kconst, not left from before (their C
+          // columns go to A, as K-padding of the next GEMM)
+          rs_v_r   <= (!g_pad_row && mode_r == MODE_A) || (mode_r == MODE_NXK);
           rs_row_r <= g_row;
           rs_sum_r <= acc_row;
         end
