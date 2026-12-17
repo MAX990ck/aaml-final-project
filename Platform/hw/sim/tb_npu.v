@@ -302,6 +302,14 @@ module tb_npu;
     cmd_ok(7'h13, BASE + C_AT, 32'd6, t_run);   // the same shape as a plain RUN: fine
     $display("drain behind capacity: 4 checks, %0d errors so far", errors);
 
+    // an illegal output range: NPU_BUS, and the NPU takes the next job
+    cmd_ok(7'h05, 32'd16, 32'd16, t_set);
+    cmd_ok(7'h00, 32'd40, (32'd16 << 16) | 32'd16, t_set);
+    cmd(3'd1, 7'h13, 32'h5000_0000, 32'd6, res, t_run);
+    if (res !== 32'hffff_fffe) begin errors = errors + 1; $display("ERROR: RUN to an illegal C: %h", res); end
+    cmd_ok(7'h13, BASE + C_AT, 32'd6, t_run);
+    $display("illegal C: 2 checks, %0d errors so far", errors);
+
     $display("tb_npu: %0d cases, coherence lines %0d, model errors %0d, errors %0d -> %s",
              ncases, coh_lines, u_mem.errors, errors,
              (errors == 0 && u_mem.errors == 0) ? "PASS" : "FAIL");

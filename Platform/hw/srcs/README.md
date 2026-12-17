@@ -108,6 +108,10 @@ funct3 = 0 是 COMP（回傳 rs1 + rs2 + funct7）。
 
 **table 載入不寫 R**：LOAD_A 寫 EW 表時，loader 不再寫 R buffer。原本它和寫 A 一樣會算列和並寫 R = ob × 列和，但資源表沒有登記 R，可能蓋掉背景 drain 正在讀的 R。
 
+**非法輸出位址不再卡住**：RUN / EW_RUN 的輸出列落在 0x6000_0000..0x6800_0000 之外時，VectorWriter 會拒絕這一列，而且不收它的資料。原本 OutWriter 停在 OW_DATA 等資料被收走，整個 NPU 就卡住。現在 OutWriter 遇到第一個非法列之後，這個 job 剩下的列都不送命令、資料直接丟掉，結果流照常排空，命令回 NPU_BUS。`tb_npu` 和 `tb_npu_ew` 各測一次，之後下一個 job 正常。
+
+**row terms 用 job 開始時的 C**：背景 EW_RUN 寫 A 並帶 row terms 時，若旁邊插入 SET_EWSHAPE，原本 row terms 的列尾遮罩會改用新的 C（舊 RTL 在這個測試錯 1651 個）。現在 C 在 job 開始時存進 `rt_cols_r`。`tb_npu_ew` 的 `run_att` 加了背景版本（插一個 C = 16 的 SET_EWSHAPE）。
+
 **移除 LUT 模式（mode 0）**：64 KiB 的 `lut[]`（16K×32，約 16 個 RAMB36）、兩個讀口和 6 級查表 pipeline 拿掉了，資源表也少了 RS_LUT。driver 在 BERT 裡所有 binary op 都已用 ARITH（每 cycle 8 個元素，查表只有 2 個），LUT 模式在整個推論中執行 0 次，所以效能不變：49 個 FC / LN call 的 co-sim replay 輸出完全相同，cycle 只有一個從中段切開的 trace（第一個 EW_RUN 沒有 SET_EWSHAPE，兩版都回 NPU_ERR）差 300 cycle。
 
 `tb_npu_ew` 的 att 案例原本會失敗，原因是 testbench 的參考路徑在設定 B 的列距之前就先 LOAD_B，不是硬體錯誤，已修正。

@@ -844,7 +844,8 @@ module NPU (
     reg  [63:0]  rt_b1_r;                       // stage 1: the bytes written this cycle
     reg  [7:0]   rt_m1_r;                       //          their mask (column < C)
     reg          rt_v1_r, rt_e1_r;              //          valid, the row's last write
-    wire [12:0]  rt_cols = (ew_cols_r == 12'd0) ? 13'd2048 : {1'b0, ew_cols_r};
+    reg  [12:0]  rt_cols_r;                     // C at the job's start (a SET_EWSHAPE beside a
+                                                //   background EW_RUN changes ew_cols_r)
     wire         rt_on   = (ew_rt_r || ew_rs_r) && ew_toa_r && toa_we;
     reg          rsw_we_r;                      // row sum to the EW row-sum RAM (rs2[9])
     reg  [9:0]   rsw_addr_r;
@@ -854,7 +855,7 @@ module NPU (
     wire         rt_busy = rt_v1_r || rt_ps_r || rsw_we_r;
     wire [12:0]  rt_pos  = {1'b0, toa_cnt_r, 2'b00};             // first column of this group
     // columns left from this group (0 past the row's end: its padding words)
-    wire [12:0]  rt_rem  = (rt_pos < rt_cols) ? rt_cols - rt_pos : 13'd0;
+    wire [12:0]  rt_rem  = (rt_pos < rt_cols_r) ? rt_cols_r - rt_pos : 13'd0;
     wire         rt_end  = toa_we2 ? (toa_cnt_r + 10'd2 == toa_len_r) : (toa_cnt_r + 10'd1 == toa_len_r);
     // stage 2: the masked sum of the 8 bytes (a tree)
     wire signed [8:0]  rt_s0 = (rt_m1_r[0] ? $signed(rt_b1_r[ 7: 0]) : 9'sd0) + (rt_m1_r[1] ? $signed(rt_b1_r[15: 8]) : 9'sd0);
@@ -1636,6 +1637,7 @@ module NPU (
             rt_prow_r     <= 10'd0;
             rt_pend_r     <= 1'b0;
             rt_ob_r       <= 10'sd0;
+            rt_cols_r     <= 13'd0;
             rt_prod_r     <= 32'sd0;
             rt_ps_r       <= 1'b0;
             rt_b1_r       <= 64'd0;
@@ -1783,6 +1785,7 @@ module NPU (
                     rt_row_r    <= 10'd0;
                     rt_acc_r    <= 20'sd0;
                     rt_ob_r     <= ob_r;
+                    rt_cols_r   <= (ew_cols_r == 12'd0) ? 13'd2048 : {1'b0, ew_cols_r};
                     if (async_job_r) begin       // in the background (rs2[6])
                         ewbg_r     <= 1'b1;
                         ewbg_ewd_r <= 1'b0;

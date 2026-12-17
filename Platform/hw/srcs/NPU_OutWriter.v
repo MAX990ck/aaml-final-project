@@ -17,6 +17,11 @@
 //   | OW_END    | next row, or wait for the writes     | rows left -> OW_CMD;    |
 //   |           |                                      | all answered -> done    |
 //
+// An illegal row range (the writer refuses the row without taking its
+// data) makes the rest of the job drop its data: every later row goes
+// through OW_CMD without a command and its groups are dropped in OW_DATA,
+// so the result stream still drains and the job ends with error set.
+//
 // Rows follow each other without waiting for the write responses (the AXI
 // master keeps a few bursts unanswered); the job ends when the last row's
 // beats are out and the master has every response (wr_idle).
@@ -35,6 +40,8 @@
 // Author: final project NPU
 // History: 2026-12-10  first version
 //          2026-12-11  pipelined rows: end on the master's wr_idle
+//          2026-12-18  an illegal range drops the rest of the job (it hung
+//                      in OW_DATA)
 //////////////////////////////////////////////////////////////////////////////////
 
 
@@ -93,6 +100,7 @@ module NPU_OutWriter #(
   reg [9:0]            groups_r;                // 4 * NB
   reg [9:0]            grp_r;                   // group of the row
   reg                  wpend_r;                 // writer transfers not yet done
+  reg                  skip_r;                  // a row was illegal: drop the rest
 
   wire [9:0]           wgroups   = n_r[11:2] + {9'd0, (n_r[1:0] != 2'd0)};    // ceil(N / 4)
   wire                 last_wgrp = (grp_r == wgroups - 1'b1);
@@ -101,13 +109,13 @@ module NPU_OutWriter #(
   wire                 end_ok    = (rows_left_r == 0) && (!wpend_r || wdone) && wr_idle;
 
   assign busy       = (st_cs != OW_IDLE);
-  assign wcmd_valid = (st_cs == OW_CMD);
+  assign wcmd_valid = (st_cs == OW_CMD) && !skip_r;
   assign wcmd_addr  = row_addr_r;
   assign wcmd_count = {20'd0, n_r};
-  assign wsrc_valid = (st_cs == OW_DATA) && in_valid;
+  assign wsrc_valid = (st_cs == OW_DATA) && in_valid && !skip_r;
   assign wsrc_data  = in_data;
   assign wsrc_keep  = (last_wgrp && n_r[1:0] != 2'd0) ? ((4'd1 << n_r[1:0]) - 4'd1) : 4'hf;
-  assign in_ready   = ((st_cs == OW_DATA) && wsrc_ready) || (st_cs == OW_DROP);
+  assign in_ready   = ((st_cs == OW_DATA) && (wsrc_ready || skip_r)) || (st_cs == OW_DROP);
 
   always @(posedge clk or negedge rst_n) begin
     if (!rst_n) st_cs <= OW_IDLE;
@@ -118,7 +126,7 @@ module NPU_OutWriter #(
     st_ns = st_cs;
     case (st_cs)
       OW_IDLE: if (start)                         st_ns = OW_CMD;
-      OW_CMD:  if (wcmd_ready)                    st_ns = OW_DATA;
+      OW_CMD:  if (wcmd_ready || skip_r)          st_ns = OW_DATA;
       OW_DATA: if (in_fire && last_wgrp)          st_ns = last_grp ? OW_END : OW_DROP;
       OW_DROP: if (in_fire && last_grp)           st_ns = OW_END;
       OW_END:  if (rows_left_r != 0)              st_ns = OW_CMD;
@@ -136,6 +144,7 @@ module NPU_OutWriter #(
       groups_r    <= 10'd0;
       grp_r       <= 10'd0;
       wpend_r     <= 1'b0;
+      skip_r      <= 1'b0;
       done        <= 1'b0;
       error       <= 1'b0;
     end
@@ -149,10 +158,14 @@ module NPU_OutWriter #(
         groups_r    <= {cfg_nb, 2'b00};
         grp_r       <= 10'd0;
         error       <= 1'b0;
+        skip_r      <= 1'b0;
       end
       if (wcmd_valid && wcmd_ready) wpend_r <= 1'b1;
       else if (wdone)               wpend_r <= 1'b0;
-      if (wdone && wdone_bad)               error <= 1'b1;
+      if (wdone && wdone_bad) begin
+        error  <= 1'b1;
+        skip_r <= 1'b1;
+      end
       if (wr_rsp_valid && wr_rsp_error)     error <= 1'b1;
 
       if (in_fire) grp_r <= last_grp ? 10'd0 : grp_r + 1'b1;

@@ -1006,6 +1006,8 @@ module tb_npu_ew;
   // its A at that copy (RUN rs2[28:16]) == LOAD_A of the same bytes from
   // memory. Zero points on both GEMMs; K of AV (= N of QK) not a multiple
   // of 16 (the A rows' padding columns hold QK's padding outputs).
+  integer att_bg = 0;                           // run_att: the COPY with row terms in the
+                                                //   background, a SET_EWSHAPE beside it
   task run_att(input integer M, input integer N, input integer K, input integer N2);
     integer i, m, c, t, nb, n_bad;
     reg [31:0] res;
@@ -1045,7 +1047,12 @@ module tb_npu_ew;
       // COPY the scores to A word 4096 with row terms to R bank 0
       cmd_ok(7'h07, 2048, (1 << 16) | nb, t);
       cmd_ok(7'h06, M, (1 << 16) | N, t);
-      cmd_ok(7'h16, (nb << 16) | 4096, 32'h88, t);              // to A, row terms, bank 0
+      if (att_bg) begin
+        cmd_ok(7'h16, (nb << 16) | 4096, 32'hc8, t);            // the same, in the background
+        cmd_ok(7'h06, 1, (1 << 16) | 16, t);                    // C = 16 while it runs
+      end
+      else
+        cmd_ok(7'h16, (nb << 16) | 4096, 32'h88, t);            // to A, row terms, bank 0
       // AV from A word 4096
       cmd_ok(7'h00, M, (N2 << 16) | N, t);
       cmd_ok(7'h05, N2, N2, t);
@@ -1178,6 +1185,10 @@ module tb_npu_ew;
     if ($test$plusargs("rbg_only")) begin     // quick: the background RUN alone
       run_att(40, 40, 64, 32);
       run_att(125, 125, 64, 64);
+      att_bg = 1;
+      run_att(125, 125, 64, 64);
+      run_att(41, 41, 64, 32);
+      att_bg = 0;
       run_rbg(40, 125);
       run_rbg(7, 19);
       $display("tb_npu_ew rbg_only: errors %0d -> %s", errors, errors == 0 ? "PASS" : "FAIL");
@@ -1199,6 +1210,9 @@ module tb_npu_ew;
     load_arith(5);
     //       R    C    x     y     x_off y_off o_off ldx ldo
     run_case(125, 512, FULL, FULL, 0,    0,    0,    0,   0);     // residual ADD
+    // an illegal output range: NPU_BUS, then the same job runs
+    cmd(7'h16, 32'h5000_0000, 0, res, t_set);
+    if (res !== 32'hffff_fffe) begin errors = errors + 1; $display("ERROR: EW_RUN to an illegal out: %h", res); end
     run_case(125, 512, FULL, ROW,  3,    1,    5,    0,   0);     // x - mean
     run_case(125, 512, ROW,  COL,  0,    2,    0,    0,   0);     // rsqrt * gamma
     run_case(125, 512, COL,  FULL, 7,    0,    3,    0,   0);     // beta - x
@@ -1267,6 +1281,10 @@ module tb_npu_ew;
     run_att(125, 125, 64, 64);               // attention on chip (one head)
     run_att(40, 40, 64, 32);                 // row terms past the row's end (C = 40, 41)
     run_att(41, 41, 64, 32);
+    att_bg = 1;
+    run_att(125, 125, 64, 64);               // a SET_EWSHAPE beside the row terms
+    run_att(41, 41, 64, 32);
+    att_bg = 0;
     u_mem.stall_pct = 20;
     run_pipe(42, 512, 5, 6);                 // LayerNorm-like chunk
     run_pipe(7, 19, 7, 5);
