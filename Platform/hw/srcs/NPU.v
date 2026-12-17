@@ -752,7 +752,7 @@ module NPU (
     wire [9:0]   g_idx;
 
     // loader -> core buffers
-    wire         a_we, q_we, r_we, ct_rd_en;
+    wire         a_we, q_we, r_we;
     wire [14:0]  a_waddr;
     wire [31:0]  a_wdata, r_wdata;
     wire [3:0]   b_we, ct_we;
@@ -761,8 +761,8 @@ module NPU (
     wire [511:0] b_wdata;
     wire [10:0]  q_waddr;
     wire [69:0]  q_wdata;
-    wire [6:0]   ct_waddr, ct_raddr;
-    wire [127:0] ct_wdata, ct_rdata;
+    wire [6:0]   ct_waddr;
+    wire [127:0] ct_wdata;
     wire [9:0]   r_waddr;
 
     // core -> u_ow, EW core -> u_ow2
@@ -1025,9 +1025,6 @@ module NPU (
         .ct_we              (ct_we),
         .ct_waddr           (ct_waddr),
         .ct_wdata           (ct_wdata),
-        .ct_rd_en           (ct_rd_en),
-        .ct_raddr           (ct_raddr),
-        .ct_rdata           (ct_rdata),
 
         // R buffer (row zero-point term)
         .r_we               (r_we),
@@ -1094,9 +1091,6 @@ module NPU (
         .ct_we              (ct_we),
         .ct_waddr           ({ld_cthi_r, ld_bank_r, ct_waddr}),
         .ct_wdata           (ct_wdata),
-        .ct_rd_en           (ct_rd_en),
-        .ct_raddr           ({ld_cthi_r, ld_bank_r, ct_raddr}),
-        .ct_rdata           (ct_rdata),
 
         // R buffer (row zero-point term)
         .r_we               (ld_r_we || rt_we),

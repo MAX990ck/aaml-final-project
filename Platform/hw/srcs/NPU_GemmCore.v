@@ -139,9 +139,6 @@ module NPU_GemmCore #(
   input      [3:0]          ct_we,              // CT write, one bit per lane
   input      [CT_AW+1:0]    ct_waddr,           // {slot, CT word}
   input      [4*32-1:0]     ct_wdata,           // lane j at [32j +: 32]
-  input                     ct_rd_en,           // CT read (loader, while idle)
-  input      [CT_AW+1:0]    ct_raddr,           // {slot, CT word}
-  output reg [4*32-1:0]     ct_rdata,           // next cycle
   input                     r_we,               // R write
   input      [M_W-1:0]      r_waddr,            // row m
   input      [31:0]         r_wdata,            // row term
@@ -585,15 +582,15 @@ module NPU_GemmCore #(
   reg  [31:0]          ct_mem1 [0:(4<<CT_AW)-1];
   reg  [31:0]          ct_mem2 [0:(4<<CT_AW)-1];
   reg  [31:0]          ct_mem3 [0:(4<<CT_AW)-1];
-  wire                 ct_rd   = dr_valid || ct_rd_en;
-  wire [CT_AW+1:0]     ct_rdad = dr_valid ? {d_ctslot_r, dr_qaddr[CT_AW-1:0]} : ct_raddr;
+  reg  [4*32-1:0]      ct_rdata;                // the drain's CT word, next cycle
+  wire [CT_AW+1:0]     ct_rdad = {d_ctslot_r, dr_qaddr[CT_AW-1:0]};
 
   always @(posedge clk) begin
     if (ct_we[0]) ct_mem0[ct_waddr] <= ct_wdata[31:0];
     if (ct_we[1]) ct_mem1[ct_waddr] <= ct_wdata[63:32];
     if (ct_we[2]) ct_mem2[ct_waddr] <= ct_wdata[95:64];
     if (ct_we[3]) ct_mem3[ct_waddr] <= ct_wdata[127:96];
-    if (ct_rd) begin
+    if (dr_valid) begin
       ct_rdata <= {ct_mem3[ct_rdad], ct_mem2[ct_rdad], ct_mem1[ct_rdad], ct_mem0[ct_rdad]};
     end
   end

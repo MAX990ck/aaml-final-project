@@ -89,9 +89,6 @@ module NPU_TileLoader #(
   output reg [3:0]           ct_we,
   output reg [CT_AW-1:0]     ct_waddr,
   output reg [4*32-1:0]      ct_wdata,
-  output reg                 ct_rd_en,
-  output reg [CT_AW-1:0]     ct_raddr,
-  input      [4*32-1:0]      ct_rdata,
   output reg                 r_we,
   output reg [M_W-1:0]       r_waddr,
   output reg [31:0]          r_wdata
@@ -183,8 +180,6 @@ module NPU_TileLoader #(
       b_we      <= 4'd0;
       q_we      <= 1'b0;
       ct_we     <= 4'd0;
-      ct_rd_en  <= 1'b0;                       // never reads CT (kept for the port)
-      ct_raddr  <= {CT_AW{1'b0}};
       r_we      <= 1'b0;
     end
     else begin
@@ -192,7 +187,6 @@ module NPU_TileLoader #(
       b_we     <= 4'd0;
       q_we     <= 1'b0;
       ct_we    <= 4'd0;
-      ct_rd_en <= 1'b0;
       r_we     <= 1'b0;
       rs_v_r   <= 1'b0;
       km_v_r   <= 1'b0;
