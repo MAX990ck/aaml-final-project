@@ -647,6 +647,58 @@ module tb_npu_ew;
     end
   endtask
 
+  // an EW_RUN to the A buffer in the background, then one to A in the
+  // foreground (it waits in S_PREP for EwCore): when the second returns, its
+  // output must be in A (the first one's done must not complete it); read
+  // back at once by COPY
+  task run_ew2(input integer R, input integer C);
+    integer i, m, c, cb, xw, ewb, da, db, t, n_bad;
+    reg [31:0] res;
+    reg [7:0] want;
+    begin
+      cb  = (C + 15) / 16;
+      ewb = 512;
+      xw  = R * cb;
+      da  = ewb + 2 * xw;
+      db  = da + xw;
+      load_op(X_AT, FULL, R, C, 0, ewb, t);
+      load_op(Y_AT, ROW, R, C, 0, ewb + xw, t);
+      set_op(7'h07, FULL, C, ewb);
+      set_op(7'h08, ROW, C, ewb + xw);
+      cmd_ok(7'h06, R, (ew_mode << 16) | C, t);
+      cmd_ok(7'h05, 0, 0, t);
+      cmd_ok(7'h16, (cb << 16) | da, 32'h4c, t);   // background, beside, to A
+      cmd_ok(7'h16, (cb << 16) | db, 32'h08, t);   // foreground to A: waits for EwCore
+      if (dut.ew_busy) begin                       // its own job must be over
+        errors = errors + 1;
+        $display("ERROR: the 2nd EW_RUN returned while EwCore is busy");
+      end
+      for (i = 0; i < R * C + 16; i = i + 1) u_mem.mem[O_AT + i] = i * 37 + 5;
+      cmd_ok(7'h07, db, (1 << 16) | cb, t);        // COPY it out
+      cmd_ok(7'h06, R, (1 << 16) | C, t);
+      cmd_ok(7'h05, 0, 0, t);
+      cmd_ok(7'h16, BASE + O_AT, 32'd1, t);
+      cmd(7'h17, 0, 0, res, t);
+      if (res !== 32'd0) begin
+        errors = errors + 1;
+        $display("ERROR: SYNC returned %h", res);
+      end
+      n_bad = 0;
+      for (m = 0; m < R; m = m + 1)
+        for (c = 0; c < C; c = c + 1) begin
+          want = ar_out(ew_mode, op_val(X_AT, FULL, m, c, 0, C), op_val(Y_AT, ROW, m, c, 0, C));
+          if (u_mem.mem[O_AT + m * C + c] !== want) begin
+            n_bad = n_bad + 1;
+            if (n_bad <= 5) $display("  MISMATCH 2nd EW (%0d, %0d): got %0d want %0d", m, c,
+                                     u_mem.mem[O_AT + m * C + c], want);
+          end
+        end
+      errors = errors + n_bad;
+      $display("bg EW to A then fg EW to A mode %0d R %0d C %0d: %0d errors", ew_mode, R, C, n_bad);
+      ncases = ncases + 1;
+    end
+  endtask
+
   // the same with the EW_RUN to the A buffer in place (its reads and writes
   // share port A while the GEMM streams on port B), read back by COPY
   task run_bg_toa(input integer R, input integer C);
@@ -1191,6 +1243,9 @@ module tb_npu_ew;
       att_bg = 0;
       run_rbg(40, 125);
       run_rbg(7, 19);
+      load_arith(5);
+      run_ew2(60, 125);
+      run_ew2(7, 19);
       $display("tb_npu_ew rbg_only: errors %0d -> %s", errors, errors == 0 ? "PASS" : "FAIL");
       $finish;
     end
@@ -1277,6 +1332,8 @@ module tb_npu_ew;
     load_arith(5);
     run_bg(60, 125);
     run_bg_toa(125, 125);                    // the attention tail's chain step
+    run_ew2(60, 125);                        // a foreground EW behind a background one
+    run_ew2(7, 19);
     run_rbg(40, 125);                        // the attention tail beside FC(V)
     run_att(125, 125, 64, 64);               // attention on chip (one head)
     run_att(40, 40, 64, 32);                 // row terms past the row's end (C = 40, 41)

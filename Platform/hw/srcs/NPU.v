@@ -1840,7 +1840,9 @@ module NPU (
             else if (rt_we) begin
                 rt_pend_r <= 1'b0;
             end
-            if (ew_done)   ew_seen_r   <= 1'b1;
+            // only the foreground EW_RUN's own (a job waiting in S_PREP behind
+            // the one in the background must not see that one's done)
+            if (ew_done && !ewbg_r) ew_seen_r <= 1'b1;
             // the EW_RUN in the background: core and writer, then it is over
             if (ewbg_r && ew_done) ewbg_ewd_r <= 1'b1;
             if (ow2_done) begin
