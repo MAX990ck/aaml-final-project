@@ -1,7 +1,7 @@
 // Tiled GEMM driver for the final project NPU (npu_final.h).
 //
-// Tiling: K is never split (the zero-point terms need the whole K in one
-// tile). A is loaded once per M chunk (Mt rows: Mt * KB <= 8192 A words), B
+// Tiling: K is not split (the zero-point terms need the whole K in one
+// tile), but for jobs prepared for it (GemmJob::ksplit, GemmKSplit). A is loaded once per M chunk (Mt rows: Mt * KB <= 8192 A words), B
 // and the biases once per (M chunk, N tile); N tiles are as wide as the B
 // buffer (NB * KB <= 128) and the C buffer (Mt * NB <= 1024) allow. For the
 // BERT layers (M = 125) this is one M chunk for K <= 1024, so every operand
@@ -89,21 +89,22 @@ uint32_t PrefetchNow(int bank, int ct) {
   if (!g_next_set) return 0;
   g_next_set = false;
   const GemmJob& j = g_next;
-  int mt = 0, nt = 0;
+  int mt = 0, nt = 0, k0 = j.K, ldb = j.ldb;
   bool behind = false;
-  if (!TilePlan(j, 1, &mt, &nt, &behind)) return 0;
+  if (j.ksplit) { mt = j.M; nt = NPU_KS_N; k0 = NPU_KS_K; ldb = 0; }
+  else if (!TilePlan(j, 1, &mt, &nt, &behind)) return 0;
   const int n0 = Min(nt, j.N);
   uint32_t r = NPU_CMD(NPU_SET_ZP, (uint32_t)j.oa, (uint32_t)j.ob);
   r |= NPU_CMD(NPU_SET_KCONST, (uint32_t)(j.K * j.oa * j.ob), 0u);
-  r |= NPU_CMD(NPU_SET_SHAPE, (uint32_t)Min(mt, j.M), ((uint32_t)n0 << 16) | (uint32_t)j.K);
-  r |= NPU_CMD(NPU_SET_STRIDE, (uint32_t)j.ldb, (uint32_t)j.ldc);
+  r |= NPU_CMD(NPU_SET_SHAPE, (uint32_t)Min(mt, j.M), ((uint32_t)n0 << 16) | (uint32_t)k0);
+  r |= NPU_CMD(NPU_SET_STRIDE, (uint32_t)ldb, (uint32_t)j.ldc);
   r |= NPU_CMD(NPU_LOAD_B, (uintptr_t)j.b,
                (j.b_kxn ? NPU_B_KXN : 0u) | NPU_B_ASYNC | NPU_BANK(bank) | NPU_B_CT(ct));
   if (r != 0) return r;
   g_bload.valid = true;
   g_bload.b = j.b;
-  g_bload.ldb = j.ldb;
-  g_bload.K = j.K;
+  g_bload.ldb = ldb;
+  g_bload.K = k0;
   g_bload.nt = n0;
   g_bload.kxn = j.b_kxn;
   g_bload.oa = j.oa;
@@ -113,7 +114,107 @@ uint32_t PrefetchNow(int bank, int ct) {
   return 0;
 }
 
-bool Gemm(const GemmJob& j) { return GemmBatch(&j, 1); }
+bool KSplitOk(int M, int K, int N, int32_t ob) {
+  return GemmSupported(M, K, N, true) && ob == 0 && K % NPU_KS_K == 0 && N % NPU_KS_N == 0 &&
+         M * (NPU_KS_K / 16) * NPU_KS_REGIONS <= NPU_A_WORDS &&
+         M * (NPU_KS_N / 16) <= NPU_C_WORDS && M * CeilDiv(K, 16) > NPU_A_WORDS;
+}
+
+namespace {
+
+// K split, A ping-pong. Per N group: C (M x NPU_KS_N int32) accumulates over
+// the K chunks, the last one drains. The chunks go 0 .. n-1 in one group and
+// n-1 .. 0 in the next, and chunk k sits in A region k % 4, so the chunks
+// around a turn are not read again. While step g computes in the background,
+// B of step g + 1 and A of step g + 2 load beside it. The zero-point terms
+// cannot be used (CT / R hold one K tile): ob = 0, and oa * sum(B) is in the
+// bias. On an NPU without NPU_RUN_BG for a RUN without a drain the result is
+// the same, only slower.
+bool GemmKSplit(const GemmJob& j) {
+  if (!KSplitOk(j.M, j.K, j.N, j.ob) || j.bias == nullptr || j.c_split != 0) return false;
+  const int nk = j.K / NPU_KS_K, steps = nk * (j.N / NPU_KS_N);
+  const int rw = j.M * (NPU_KS_K / 16);          // A words of a region
+  if (j.coh_a) CacheClean(j.a, (uint32_t)(j.M * j.K));
+  if (j.coh_b) CacheClean(j.b, (uint32_t)(j.N * j.K));
+  if (j.coh_c) CacheFlush(j.c, (uint32_t)((j.M - 1) * j.ldc + j.N));
+
+  struct Step { int n, k, chunk; };              // N group, position in it, K chunk
+  auto next = [&](Step s) -> Step {
+    if (++s.k == nk) { s.k = 0; ++s.n; }
+    s.chunk = (s.n & 1) ? nk - 1 - s.k : s.k;
+    return s;
+  };
+  int have[NPU_KS_REGIONS];
+  for (int i = 0; i < NPU_KS_REGIONS; ++i) have[i] = -1;
+  auto shape = [&]() -> uint32_t {
+    return NPU_CMD(NPU_SET_SHAPE, (uint32_t)j.M, ((uint32_t)NPU_KS_N << 16) | NPU_KS_K) |
+           NPU_CMD(NPU_SET_STRIDE, 0u, (uint32_t)j.ldc);       // dense loads, C stride
+  };
+  auto load_a = [&](int chunk, uint32_t fl) -> uint32_t {
+    const int reg = chunk % NPU_KS_REGIONS;
+    if (have[reg] == chunk) return 0u;
+    have[reg] = chunk;
+    return NPU_CMD(NPU_LOAD_A, (uintptr_t)(j.a + chunk * j.M * NPU_KS_K),
+                   NPU_A_BASE(reg * rw) | NPU_A_BESIDE | fl);
+  };
+  auto load_b = [&](const Step& s, int bank, uint32_t fl) -> uint32_t {
+    return NPU_CMD(NPU_LOAD_B, (uintptr_t)(j.b + (s.n * nk + s.chunk) * (NPU_KS_N * NPU_KS_K)),
+                   NPU_BANK(bank) | fl);
+  };
+
+  const uint32_t act = ((uint32_t)(j.act_max & 0xff) << 16) |
+                       ((uint32_t)(j.act_min & 0xff) << 8) | (uint32_t)(j.out_zp & 0xff);
+  uint32_t r = NPU_CMD(NPU_SET_QUANT, act, NPU_Q_UNIFORM | NPU_Q_BIAS);
+  r |= NPU_CMD(NPU_SET_MULT, (uint32_t)j.mult, (uint32_t)j.shift);
+  r |= NPU_CMD(NPU_SET_ZP, 0u, 0u);
+  r |= NPU_CMD(NPU_SET_KCONST, 0u, 0u);
+  r |= shape();
+  const bool bpre = g_bload.valid && g_bload.b == j.b && g_bload.K == NPU_KS_K &&
+                    g_bload.nt == NPU_KS_N && !g_bload.kxn;
+  int bank = bpre ? g_bload.bank : 0;
+  if (bpre) ++g_bprefetch;
+  Step s = {0, 0, 0};
+  r |= load_a(s.chunk, 0u);
+  if (!bpre) r |= load_b(s, bank, 0u);
+  for (int g = 0; g < steps && r == 0; ++g) {
+    const Step s1 = next(s), s2 = next(s1);
+    const bool drain = s.k == nk - 1;
+    if (s.k == 0) r |= NPU_CMD(NPU_LOAD_Q, (uintptr_t)(j.bias + s.n * NPU_KS_N), NPU_Q_BIAS_ONLY);
+    if (drain) {
+      // this RUN waits for its drain: the next step's B loads beside it (its
+      // A chunk is the same one)
+      if (g + 1 < steps) {
+        r |= load_b(s1, bank ^ 1, NPU_B_ASYNC);
+      }
+      else if (g_next_set) {
+        r |= PrefetchNow(bank ^ 1, 0);
+        r |= shape();
+      }
+    }
+    r |= NPU_CMD(NPU_RUN, (uintptr_t)(j.c + s.n * NPU_KS_N),
+                 (s.k == 0 ? NPU_RUN_INIT : 0u) | (drain ? NPU_RUN_DRAIN : NPU_RUN_BG) |
+                     NPU_BANK(bank) | NPU_RUN_ABASE((s.chunk % NPU_KS_REGIONS) * rw));
+    if (!drain) {
+      r |= load_a(s1.chunk, NPU_A_ASYNC);
+      r |= load_b(s1, bank ^ 1, NPU_B_ASYNC);
+      // not over the region of this step or the next
+      const int reg = s2.chunk % NPU_KS_REGIONS;
+      if (g + 2 < steps && reg != s.chunk % NPU_KS_REGIONS && reg != s1.chunk % NPU_KS_REGIONS)
+        r |= load_a(s2.chunk, NPU_A_ASYNC);
+    }
+    bank ^= 1;
+    s = s1;
+  }
+  if (r != 0) {
+    (void)Sync();                                // nothing left in the background
+    return false;
+  }
+  return true;
+}
+
+}  // namespace
+
+bool Gemm(const GemmJob& j) { return j.ksplit ? GemmKSplit(j) : GemmBatch(&j, 1); }
 
 bool GemmBatch(const GemmJob* js, int nj) {
   if (nj < 1) return true;

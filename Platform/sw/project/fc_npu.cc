@@ -12,6 +12,7 @@
 
 #include "attn_fuse.h"
 #include "cls_rows.h"
+#include "ffn_ksplit.h"
 #include "graph_fuse.h"
 #include "layout_fuse.h"
 #include "mask_const.h"
@@ -42,6 +43,8 @@ TfLiteRegistration& Reference() {
 void* Init(TfLiteContext* context, const char* buffer, size_t length) {
   return context->AllocatePersistentBuffer(context, sizeof(OpData));
 }
+
+bool KSplitFcJob(TfLiteContext* context, const TfLiteNode* node, npu::GemmJob* j);
 
 TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
   static int prep_count = 0;
@@ -92,7 +95,10 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
     bool last = i >= 0;
     for (int k = i + 1; last && k < g.nops; ++k)
       if (NodeCode(g, k) == tflite::BuiltinOperator_FULLY_CONNECTED) last = false;
-    if (last) ClsRowsBuild(context);
+    if (last) {
+      ClsRowsBuild(context);
+      KSplitBuild(context, KSplitFcJob);         // the FFN pairs (ffn_ksplit.h)
+    }
   }
   NPU_TRACE("PREP FC %d: done\n", prep_id);
   return kTfLiteOk;
@@ -142,6 +148,14 @@ void FcJob(TfLiteContext* context, const TfLiteNode* node, const int8_t* alt, np
   j.a_tensor = node->inputs->data[kFullyConnectedInputTensor];
 }
 
+// KSplitBuild: the job of a FULLY_CONNECTED of ours on the NPU
+bool KSplitFcJob(TfLiteContext* context, const TfLiteNode* node, npu::GemmJob* j) {
+  const OpData* data = static_cast<const OpData*>(node->user_data);
+  if (data == nullptr || !data->npu) return false;
+  FcJob(context, node, nullptr, j);
+  return true;
+}
+
 TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
   if (FuseSkip(node)) return kTfLiteOk;          // computed by a fused kernel
   if (AttnConstStart(context, node)) return kTfLiteOk;   // Q / K of a constant attention: not needed
@@ -155,11 +169,17 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
     // RESHAPE + TRANSPOSE after it folded into the C layout (layout_fuse.h)
     const bool fused = LayoutFc(context, node, FcNpuReadsInputFirst(context, node), &j.c, &j.ldc,
                                 &j.c_split, &j.c_split_stride);
+    // an FFN pair: the first FC writes K chunks, the second reads them
+    const bool chunked = !fused && KSplitUp(node, &j);
+    KSplitUpDone(node, false);
+    if (alt == nullptr) KSplitDown(node, false, &j);
     if (npu::Gemm(j)) {
+      if (chunked) KSplitUpDone(node, true);
       if (fused) LayoutDone(node);
       return kTfLiteOk;
     }
     if (fused) return kTfLiteError;   // the output may overlap the input, partly written
+    if (j.ksplit) KSplitRestore(node, const_cast<int8_t*>(j.a));
   }
   if (alt != nullptr) LayoutFcInputToTensor(context, node, alt);
   return Reference().invoke(context, node);
@@ -196,6 +216,7 @@ void FcPrefetchNext(TfLiteContext* context, const TfLiteNode* node) {
         return;
       static npu::GemmJob j;
       FcJob(context, n, nullptr, &j);
+      KSplitDown(n, true, &j);
       npu::SetPrefetch(&j);
       return;
     }

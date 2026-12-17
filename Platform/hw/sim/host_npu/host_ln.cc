@@ -4,6 +4,7 @@
 #include <string.h>
 #include "data_move_npu.h"
 #include "attn_fuse.h"
+#include "ffn_ksplit.h"
 #include "layout_fuse.h"
 #include "npu_final.h"
 #include "layer_norm_npu.h"
@@ -34,5 +35,6 @@ int main(int argc, char** argv) {
   printf("LayerNorm row parameters on chip: %d, attention tails beside the FC: %d, A loads reused: %d, attention on chip: %d, B prefetched: %d\n", layer_norm_onchip_count(), attn_tail_count(), npu::g_areuse, attn_onchip_count(), npu::g_bprefetch);
   printf("LayerNorm fused: %d, attention chains fused: %d, head transposes folded: %d, RESHAPE without copy: %d, NPU commands %ld, EW to A %ld\n",
          layer_norm_fused_count(), attn_fused_count(), layout_fused_count(), data_move_alias_count(), c, t);
+  printf("FFN K split: %d pairs, %d runs\n", ksplit_plans(), ksplit_runs());
   return 0;
 }

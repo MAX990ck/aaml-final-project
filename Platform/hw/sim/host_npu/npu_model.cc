@@ -26,6 +26,7 @@ int8_t Bb[2][2048 * 2048];     // bank: B[k][n] at k * 2048 + n
 int32_t qb_[2048], qm_[2048], qs_[2048];
 int32_t out_zp_ = 0, act_min_ = -128, act_max_ = 127, mult_ = 0, shift_ = 0, oa_ = 0, ob_ = 0;
 bool q_uni_ = false, zp_en_ = false, q_bias_ = false;
+int32_t Cacc[1024][2048];      // C buffer, for a K split over RUNs (no zero-point terms)
 
 // ARITH / softmax lane tables (LUT words 0..1023): two sets (LOAD_A to the
 // table rs2[4], EW_RUN rs2[5])
@@ -197,9 +198,16 @@ uint32_t Npu(uint32_t f7, uintptr_t rs1, uintptr_t rs2) {
       }
       return 0;
     }
-    case 0x13: {                                     // RUN (whole K: init and drain)
+    case 0x13: {                                     // RUN
       ++g_runs;
-      if (((rs2 >> 1) & 3) != 3) return kErr;
+      const bool init = (rs2 >> 1) & 1, drain = (rs2 >> 2) & 1;
+      if (!(init && drain) && zp_en_) return kErr;   // CT / R hold one K tile's terms only
+      // NPU_FAIL_KSPLIT=<n>: the n-th RUN that drains a split K fails (fallback test)
+      if (drain && !init) {
+        static const char* f = getenv("NPU_FAIL_KSPLIT");
+        static int nth = 0;
+        if (f != nullptr && ++nth == atoi(f)) return kErr;
+      }
       const int bank = (rs2 >> 3) & 1;
       const bool toa = (rs2 >> 10) & 1;              // C rows to A: rs1 = rstep << 16 | word
       const uint32_t abase = (rs2 >> 16) & 0x1fff;   // A word of A[0][0]
@@ -210,12 +218,14 @@ uint32_t Npu(uint32_t f7, uintptr_t rs1, uintptr_t rs2) {
       for (uint32_t m = 0; m < m_; ++m) {
         if (toa) memset(crow, 0, sizeof(crow));
         for (uint32_t n = 0; n < n_; ++n) {
-          int32_t acc = 0;
+          int32_t acc = init ? 0 : Cacc[m][n];
           for (uint32_t k = 0; k < k_; ++k) {
             const int32_t a = (int8_t)A[(abase + m * kb + k / 16) & 8191][k % 16];
             const int32_t b = Bb[bank][k * 2048 + n];
             acc += zp_en_ ? (a + oa_) * (b + ob_) : a * b;
           }
+          Cacc[m][n] = acc;
+          if (!drain) continue;
           if (q_bias_) acc += qb_[n];
           const int32_t mu = q_uni_ ? mult_ : qm_[n], sh = q_uni_ ? shift_ : qs_[n];
           int32_t o = tflite::MultiplyByQuantizedMultiplier(acc, mu, sh) + out_zp_;

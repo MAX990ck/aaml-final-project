@@ -63,8 +63,9 @@
 #define NPU_RUN_TOA (1u << 10)                // RUN (not behind): C rows to the A buffer,
                                               // rs1 = row step << 16 | first word (as EW_RUN)
 #define NPU_RUN_ABASE(w) ((uint32_t)(w) << 16) // RUN: A word of A[0][0] (default 0)
-#define NPU_RUN_BG (1u << 9)                  // RUN behind (not WAIT): completes at once, the
-                                              // compute runs in the background (STATUS bit 3)
+#define NPU_RUN_BG (1u << 9)                  // RUN behind (not WAIT), or without NPU_RUN_DRAIN:
+                                              // completes at once, the compute runs in the
+                                              // background (STATUS bit 3)
 #define NPU_A_RBANK(b) ((uint32_t)(b) << 3)   // LOAD_A: R bank it writes (bank 1: M <= 512)
 #define NPU_Q_BIAS_ONLY 2u   // LOAD_Q: N int32 biases
 #define NPU_RUN_INIT 2u
@@ -213,7 +214,21 @@ struct GemmJob {
   // M chunk, its LOAD_A is skipped when the A buffer already holds it
   // (g_aload), and recorded after it
   int a_tensor = -1;
+  // K split (0: none): A and B in K chunks of NPU_KS_K columns, set by
+  // ffn_ksplit.cc when KSplitOk. a: chunk k (M x NPU_KS_K, dense) at
+  // k * M * NPU_KS_K; b (N x K): tile (n group of NPU_KS_N, chunk k),
+  // NPU_KS_N x NPU_KS_K dense, at (group * (K / NPU_KS_K) + k) tiles; bias:
+  // with oa * (row sums of B) folded in. lda / ldb / b_kxn are not used.
+  bool ksplit = false;
 };
+
+// K split tiles: one B bank (128 blocks), a quarter of A (M <= 128)
+#define NPU_KS_K 256
+#define NPU_KS_N 128
+#define NPU_KS_REGIONS 4
+// The shape and zero points allow the K split, and without it A would not
+// fit the A buffer (the B tiles would be read once per M chunk).
+bool KSplitOk(int M, int K, int N, int32_t ob);
 
 // True when the shape fits the buffers (K whole in one tile).
 bool GemmSupported(int M, int K, int N, bool zp);

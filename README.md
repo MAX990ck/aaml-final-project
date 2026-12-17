@@ -75,3 +75,30 @@ attention_mask 進入模型後經過 `RESHAPE → CAST(float) → QUANTIZE(int8)
 
 **修改的檔案**
 `Platform/sw/project/mask_const.cc/.h`（新增）、`Platform/sw/project/attn_fuse.cc`、`Platform/sw/project/data_move_npu.cc`、`Platform/sw/project/fc_npu.cc`、`Platform/sw/project/tflm_ops.cc`、`Platform/sw/tflm_patches/tensorflow/lite/micro/micro_mutable_op_resolver.h`（`AddCast`、`AddQuantize` 可傳入自訂 registration）、兩個 host 驗證腳本加入 `mask_const.cc`
+
+### 優化：FFN Down 依 K 切塊，A 用乒乓緩衝（K-split）
+
+**問題**
+FFN Down 的 FC 是 125×2048×512，A（輸入）有 250 KiB，NPU 的 A buffer 只有 128 KiB 放不下。原本把 M 切成 64 + 61 列分兩批算：
+- 載入每批 A 時，陣列只能空等。
+- 1 MiB 的權重因為分兩批而讀了兩次。
+
+**修改內容**
+1. **Prepare 階段的前處理**：找出 FFN Up → Down 的 FC 配對（Up 的輸出只給 Down 讀），共 7 組（最後一層只算 [CLS] 列，維持原本流程）。把 Down 的權重重排成每個 K 塊連續存放，讓 DMA 用長 burst 讀取。
+2. **Eval 階段**：
+   - M=125 不切，改切 K（每塊 256）和 N（每組 128），權重只讀一次。
+   - A buffer 分成 4 區，第 k 塊放在第 k%4 區；K 依來回（zigzag）順序走，轉折處的 A 不必重載。
+   - 陣列算第 g 塊時，同時載入第 g+1 塊的 B 和第 g+2 塊的 A。
+   - FFN Up 直接寫出 Down 需要的 K 塊排列（沿用既有的 `c_split` 輸出），不必另外搬一次。
+   - A 的 zero point 項 `oa·ΣB` 在 Prepare 時併入 bias（這個模型所有 FC 權重的 zero point 都是 0），所以切開 K 也不用硬體的 zero point 項。
+3. **RTL**：`NPU.v` 原本只有「做完要寫出 C」的 RUN 能在背景執行，現在 K 切塊的中間塊（只累加、不寫出，RUN 的 rs2[9] 設、rs2[2] 不設）也可以，CPU 才能在陣列計算時下載入命令。
+4. **Fallback**：NPU 指令失敗時，把 A 還原成 TFLM 的排列，交回原本的 kernel 計算。
+
+**正確性**
+host 模型上 5 筆公開測資的輸出，和關閉 K-split 時逐 byte 相同；另外 40 筆隨機與邊界輸入和純 TFLM kernel 逐位元相同；故意注入 NPU 失敗時 fallback 結果也正確。用真實 driver 命令在 RTL 上跑一層 FFN Up → Down，8 MiB 記憶體和預期零差異。上板測試 5 筆公開測資，output[0] 和 output[1] 全部 PASS。post-route WNS +0.390 ns。編譯時加 `-DFFN_KSPLIT=0` 可以關閉這個優化（需搭配新的 bitstream；舊 bitstream 結果正確但較慢）。
+
+**效果**
+5 筆公開測資總時間從 1119 ms 降到 1089 ms，減少約 2.7%。
+
+**修改的檔案**
+`Platform/sw/project/ffn_ksplit.cc/.h`（新增）、`Platform/sw/project/npu_final.cc/.h`（`GemmKSplit`）、`Platform/sw/project/fc_npu.cc`、`Platform/sw/app/tflm_runner.cc`（`PROJECT_DIAG` 印 `ksplit_plans`、`ksplit_runs`）、`Platform/hw/srcs/NPU.v`、`Platform/hw/srcs/README.md`、`Platform/hw/sim/host_npu/npu_model.cc`（支援 K 切開的 RUN 與故障注入）、`Platform/hw/sim/host_npu/host_ln.cc`、兩個 host 驗證腳本加入 `ffn_ksplit.cc`

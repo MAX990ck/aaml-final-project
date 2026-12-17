@@ -99,7 +99,9 @@
 //                  for it (so a plain RUN at the end of a layer returns
 //                  with every C byte written); its bus error is reported by
 //                  the next job.
-//                  rs2[9] = 1 with drain behind (not rs2[7]): the compute
+//                  rs2[9] = 1 with drain behind (not rs2[7]), or with no
+//                  drain at all (not rs2[2]: a middle K tile of a K-split
+//                  GEMM): the compute
 //                  runs in the background too: the command completes once
 //                  it has started (STATUS bit 3 until its drain is handed
 //                  over); jobs that share none of its resources go on
@@ -1559,7 +1561,8 @@ module NPU (
                 async_job_r   <= ((job_r == C_LOAD_B) && rs2_i[2]) ||
                                  ((job_r == C_LOAD_A) && rs2_i[2]) ||
                                  ((job_r == C_EW_RUN) && rs2_i[6]) ||  // EW in the background
-                                 ((job_r == C_RUN) && rs2_i[9] && run_db_now && !rs2_i[7]);
+                                 ((job_r == C_RUN) && rs2_i[9] && run_db_now && !rs2_i[7]) ||
+                                 ((job_r == C_RUN) && rs2_i[9] && !rs2_i[2]);   // a K tile without a drain
                 run_bank_r    <= rs2_i[3];
                 run_db_r      <= run_db_now;
                 run_wait_r    <= rs2_i[7];
