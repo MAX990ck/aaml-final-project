@@ -225,6 +225,7 @@ void FcPrefetchNext(TfLiteContext* context, const TfLiteNode* node) {
           g.nar[k].registration->invoke != Eval)
         return;
       static npu::GemmJob j;
+      j = npu::GemmJob();                      // FcJob does not set every field (ksplit)
       FcJob(context, n, nullptr, &j);
       KSplitDown(n, true, &j);
       npu::SetPrefetch(&j);
