@@ -1260,6 +1260,10 @@ module tb_npu_ew;
     if (res !== ERR) begin errors = errors + 1; $display("ERROR: EW mode 0 accepted"); end
     cmd(7'h16, BASE + O_AT, 0, res, t_set);
     if (res !== ERR) begin errors = errors + 1; $display("ERROR: EW_RUN in mode 0: %h", res); end
+    // row terms to R bank 1 hold R <= 512 rows
+    cmd(7'h06, 513, (1 << 16) | 16, res, t_set);
+    cmd(7'h16, (1 << 16) | 4096, 32'h188, res, t_set);
+    if (res !== ERR) begin errors = errors + 1; $display("ERROR: EW row terms of 513 rows to R bank 1: %h", res); end
 
     // operand addressing (ARITH ADD, then MUL)
     load_arith(5);

@@ -138,6 +138,9 @@
 //                  bytes); rs2[10] = 1 with RSUM and rs2[4]: the row sums
 //                  from that RAM (an earlier EW_RUN with rs2[9]), no A reads
 //                  (LayerNorm: MEAN of the ADD / SQD just written to A);
+//                  rs2[7] = 1 with rs2[3]: also each row's row term (the
+//                  A-side zero-point term of the next GEMM) to R bank rs2[8]
+//                  (bank 1 = rows 512.. of R: R <= 512, else NPU_ERR);
 //                  rs2[5] = lane table set (ARITH, softmax, thresholds): an
 //                  async LOAD_A to the table (rs2[1] | rs2[2], set rs2[4])
 //                  may run beside an EW_RUN of the other set
@@ -1340,6 +1343,8 @@ module NPU (
     // R bank 1 (LOAD_A rs2[3], RUN rs2[8]) holds rows 512.. of bank 0: M <= 512
     wire rbank_bad = (m_r > 10'd512) &&
                      (((job_r == C_LOAD_A) && !c_rs2[1] && c_rs2[3]) || ((job_r == C_RUN) && c_rs2[8]));
+    // the same for an EW_RUN's row terms (to A, rs2[7]; R bank rs2[8]) of its rows
+    wire ew_rbank_bad = (ew_rows_r > 10'd512) && c_rs2[3] && c_rs2[7] && c_rs2[8];
     wire run_toa_bad = (job_r == C_RUN) && c_rs2[10] && (c_rs2[4] || !c_rs2[2]);
     // per-channel quantization is gone: LOAD_Q records, or a drain after a
     // SET_QUANT without rs2[0]
@@ -1348,7 +1353,7 @@ module NPU (
     // drain that reads it); with N > 1024 half 0 spans both halves
     wire q_big   = (n_r > 12'd1024);
     wire qhalf_bad = q_big && (((job_r == C_LOAD_Q) && c_rs2[3]) || ((job_r == C_RUN) && c_rs2[2] && c_rs2[5]));
-    wire prep_bad = ew_job ? !ew_ok_r : run_toa_bad || q_bad || qhalf_bad ||
+    wire prep_bad = ew_job ? (!ew_ok_r || ew_rbank_bad) : run_toa_bad || q_bad || qhalf_bad ||
                     ((!is_cache && !is_sync && !shape_ok_r) || (run_db_now && !half_ok_r) || rbank_bad);
     // ---------------- resource table (S_PREP hold) ----------------
     // A job may start while background work runs (an async load, a drain
@@ -1420,7 +1425,10 @@ module NPU (
                 j_rd[RS_TS + c_rs2[5]] = 1'b1;
                 if (!c_rs2[3]) j_ex[RS_WR2] = 1'b1;   // its own row writer (u_ow2)
                 else           j_ex[RS_TOA] = 1'b1;   // the A writer
-                if (c_rs2[3] && c_rs2[7]) j_wr[RS_RB + c_rs2[8]] = 1'b1;   // row terms
+                if (c_rs2[3] && c_rs2[7]) begin       // row terms
+                    j_wr[RS_RB + c_rs2[8]] = 1'b1;
+                    if (ew_rows_r > 10'd512) j_wr[RS_RB + 1] = 1'b1;
+                end
             end
             default: ;
         endcase
