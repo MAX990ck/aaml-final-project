@@ -151,7 +151,7 @@ struct Plan {
   int32_t* thr2;                // v, the same
   int32_t* blk5;                // step 5's ARITH block over v
   EwNodeInfo ew5v;
-  bool piped;                   // onchip and every step an ARITH block: RunPiped
+  bool piped;                   // onchip: RunPiped
   // a residual input that may come as one row (attn_fuse.h AttnConstClaim:
   // a constant attention's output projection), or -1; the row programs
   // read it as a column operand (ACOL) and do not load it
@@ -301,6 +301,8 @@ bool Match(TfLiteContext* context, const TfLiteNode* mean, Plan* p) {
     return false;
   for (int k : {1, 3, 5, 6, 7, 8, 9})
     if (!EwBinaryNodeInfo(reg[k], n[k], &p->ew[k])) return false;
+  for (int k : {1, 5, 6, 7, 8, 9})             // the NPU steps: ARITH blocks
+    if (p->ew[k].arith == nullptr) return false;
   if (!RsqrtInt8Table(reg[4], n[4], &p->rsqrt_lut, &p->rsqrt_offset)) return false;
   if (p->ew[3].rows != R || p->ew[3].cols != 1 || ModeOf(*p, 3, t[kV]) != npu::kEwFull ||
       ModeOf(*p, 3, t[kEps]) != npu::kEwScalar)
@@ -339,6 +341,7 @@ bool MatchResidual(const GraphView& g, int i, Plan* p) {
   if (!OnlyReadBy(g, p->t[kX], i, i + kSteps - 1)) return false;
   if (!EwBinaryNodeInfo(g.nar[i - 1].registration, a, &p->ew_add)) return false;
   const EwNodeInfo& e = p->ew_add;
+  if (e.arith == nullptr) return false;
   if (e.rows != p->R || e.cols != p->C || e.mode1 != npu::kEwFull || e.mode2 != npu::kEwFull)
     return false;
   p->ta = a->inputs->data[0];
@@ -437,9 +440,7 @@ void BuildOnChip(Plan* p) {
   npu::CacheClean(p->thr2, 256 * sizeof(int32_t));
   npu::CacheClean(p->blk5, 768 * sizeof(int32_t));
   p->onchip = true;
-  p->piped = (!p->res || p->ew_add.arith != nullptr);
-  for (int k : {1, 6, 7, 8, 9})
-    if (p->ew[k].arith == nullptr) p->piped = false;
+  p->piped = true;                             // every NPU step has its block (Match)
 }
 
 // the plan started by a node (made in Prepare), or null
@@ -949,8 +950,8 @@ int Run(TfLiteContext* context, const Plan& p) {
     const int in1 = nd->inputs->data[0], in2 = nd->inputs->data[1];
     const int xt = e.swap ? in2 : in1, yt = e.swap ? in1 : in2;
     const int xp = Place(p, xt), yp = Place(p, yt);
-    uint32_t q = e.arith ? npu::LoadTable(e.arith, 3, 1024) : npu::LoadTable(e.lut, 256, 256);
-    const uint32_t mode = e.arith ? (uint32_t)e.arith_mode : NPU_EWM_LUT;
+    uint32_t q = npu::LoadTable(e.arith, 3, 1024);
+    const uint32_t mode = (uint32_t)e.arith_mode;
     if (out == nullptr)
       q |= npu::EwRunToA(mode, rt, C, base[xp], Step(PlaceMode(xp), cb), base[yp],
                          Step(PlaceMode(yp), cb), base[k < 0 ? kR1 : kStepPlace[k]], cb);

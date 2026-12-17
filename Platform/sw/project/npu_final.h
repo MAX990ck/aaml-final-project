@@ -10,9 +10,9 @@
 // command is a blocking custom instruction; the D-cache is kept coherent by
 // the NPU (range clean / flush) when asked.
 //
-// Elementwise: out[r][c] = T[x(r, c)][y(r, c)] with a 256 x 256 int8 table T
-// (NPU_EwCore), each operand full, one value per row, one per column or a
-// scalar.
+// Elementwise: out[r][c] = g(H0[x(r, c)] op H1[y(r, c)]) with the ARITH
+// tables of a binary int8 op (NPU_EwCore), each operand full, one value per
+// row, one per column or a scalar.
 #ifndef PLATFORM_SW_PROJECT_NPU_FINAL_H_
 #define PLATFORM_SW_PROJECT_NPU_FINAL_H_
 
@@ -72,7 +72,7 @@
 #define NPU_Q_BIAS_ONLY 2u   // LOAD_Q: N int32 biases
 #define NPU_RUN_INIT 2u
 #define NPU_RUN_DRAIN 4u
-#define NPU_A_TABLE 2u       // LOAD_A: write the EW table (M = 256, K = 256)
+#define NPU_A_TABLE 2u       // LOAD_A: write the EW lane tables (words 0 .. 1023)
 #define NPU_A_BASE(w) ((uint32_t)(w) << 16)   // LOAD_A: first A word
 #define NPU_A_ASYNC 4u       // LOAD_A: returns at once, an EW_RUN with NPU_EW_BESIDE
                              // overlaps it (a table load: one reading the other
@@ -98,7 +98,6 @@
 #define NPU_EW_CSTEP (1u << 16)               // SET_EWX / Y: one word per 16 columns
 #define NPU_EW_YPRM (1u << 17)                // SET_EWY: OUT row parameters from STAT
 #define NPU_EW_MODE(m) ((uint32_t)(m) << 16)  // SET_EWSHAPE: NPU_EwCore mode
-#define NPU_EWM_LUT 0u       // out = T[x][y]
 #define NPU_EWM_COPY 1u      // out = x
 #define NPU_EWM_RSUM 2u      // int32 row sums
 #define NPU_EWM_STAT 3u      // softmax: {sum acc[mx - x], mx} per row
@@ -371,15 +370,13 @@ extern uint32_t g_async_seq;
 uint32_t Status(void);                // NPU_STATUS
 uint32_t Sync(void);                  // NPU_SYNC: 0, or NPU_BUS
 
-// Elementwise job: out (R x C, dense) = T[x][y]. Operand layouts (dense):
-// full x[r * C + c], row x[r], col x[c], scalar x[0].
+// Elementwise job: out (R x C, dense) = the ARITH form of op(x, y). Operand
+// layouts (dense): full x[r * C + c], row x[r], col x[c], scalar x[0].
 enum EwMode { kEwFull = 0, kEwRow, kEwCol, kEwScalar };
 
 struct EwJob {
-  const int8_t* table;  // 64 KiB, T[x][y] at ((x ^ 0x80) << 8) | (y ^ 0x80);
-                        // already in DDR (cleaned once by the caller)
-  const int32_t* arith = nullptr;   // or the ARITH block (768 words, in DDR):
-  int arith_mode = 0;               // used instead of the table (NPU_EWM_A*)
+  const int32_t* arith = nullptr;   // the ARITH block (768 words, in DDR,
+  int arith_mode = 0;               // cleaned by the caller), NPU_EWM_A*
   const int8_t* x;
   int x_mode;           // EwMode
   const int8_t* y;
@@ -392,8 +389,8 @@ struct EwJob {
 bool EwSupported(int C);
 
 // Runs the job on the NPU (row chunks that fit the A buffer); cleans the
-// operands and flushes out first. Returns false on an NPU error (the caller
-// then computes it on the CPU).
+// operands and flushes out first. Returns false without ARITH tables or on an
+// NPU error (the caller then computes it on the CPU).
 bool Ew(const EwJob& job);
 
 // ---- building blocks (no coherence: the caller cleans / flushes) ----

@@ -10,9 +10,9 @@
 // Tables are kept across interpreters (keyed by op kind and quantization), so
 // only the first Prepare of a parameter set builds one; they live on the heap.
 //
-// On the board the lookups run on the NPU (npu::Ew, NPU_EwCore: the table
-// and both operands are DMAed into the NPU, 2 elements per cycle); the CPU
-// loops below are the fallback and the host-test path.
+// On the board the ops with an ARITH block (below) run on the NPU (npu::Ew,
+// NPU_EwCore: the block and both operands are DMAed into the NPU); the table
+// stays on the CPU, for the ops without a block and the host test.
 //
 // Prepare builds the ARITH block straight from the op data when the form fits
 // (BuildArithDirect: about 8K evaluations of the output step instead of 65536
@@ -505,11 +505,9 @@ const int8_t* GetTable(int kind, const Key& key, TfLiteContext* context, TfLiteN
 #endif
   printf(ab ? "+" : ".");
   fflush(stdout);
-  // the NPU reads the table / block from DDR: write them back once
-  if (npu::EwSupported(1)) {
-    npu::CacheClean(table, 65536);
-    if (ab) npu::CacheClean(ab, 768 * sizeof(int32_t));
-  }
+  // the NPU reads the block from DDR: write it back once (the table stays
+  // on the CPU)
+  if (npu::EwSupported(1) && ab) npu::CacheClean(ab, 768 * sizeof(int32_t));
   g_cache[g_cache_n].key = key;
   g_cache[g_cache_n].table = table;
   g_cache[g_cache_n].arith = ab;
@@ -628,10 +626,9 @@ TfLiteStatus BinEval(TfLiteContext* context, TfLiteNode* node) {
   const int8_t* b = tflite::micro::GetTensorData<int8_t>(tflite::micro::GetEvalInput(context, node, 1));
   int8_t* o = tflite::micro::GetTensorData<int8_t>(tflite::micro::GetEvalOutput(context, node, 0));
   const int R = s->rows, C = s->cols;
-  if (npu::EwSupported(C)) {
-    // table row operand = X (high index byte), column operand = Y
+  if (npu::EwSupported(C) && s->arith != nullptr) {
+    // table row operand = X (H0), column operand = Y (H1)
     npu::EwJob j;
-    j.table  = s->lut;
     j.arith  = s->arith;
     j.arith_mode = s->arith_mode;
     j.x      = s->swap ? b : a;

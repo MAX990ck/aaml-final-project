@@ -4,9 +4,8 @@
 // Description: Elementwise / row engine of the final project NPU. Works on an
 // R x C int8 tile whose operands sit in the A buffer (LOAD_A), read through
 // GemmCore's A read port while the GEMM path is idle; results stream to
-// NPU_OutWriter like GemmCore's. Modes (cfg_mode):
-//   LUT   out[m][c] = T[x][y], T a 256 x 256 int8 table in the LUT (binary
-//         int8 ops with their quantization folded in)
+// NPU_OutWriter like GemmCore's. Modes (cfg_mode; 0 is not a mode, the
+// NPU refuses it):
 //   COPY  out[m][c] = x (RESHAPE / TRANSPOSE through the operand addressing)
 //   RSUM  out[m]    = sum_c x[m][c] as int32 (MEAN; the driver divides);
 //         with cfg_thr out[m] = (count of t[j] <= sum) - 128 in byte 0, t the
@@ -15,12 +14,12 @@
 //         sums of an earlier job's rows, made by the writer of an EW_RUN to
 //         A) instead of the A buffer: no A reads, one row per ~10 cycles
 //   STAT  out[m]    = {sum_c acc[mx - x], mx}, mx = max_c x[m][c]: the first
-//         half of the int8 softmax (acc = LUT words 256..511); besides, the
+//         half of the int8 softmax (acc = table words 256..511); besides, the
 //         row's {scale, shift} = GetReciprocal of the sum (NPU_SmRecip) and
 //         mx go to the row parameters (row m of the job)
 //   OUT   out[m][c] = clamp(RDivByPOT(SRDHM(scale, exp0[mx - x]), shift)
 //         - 128), with {scale, shift, mx} = bytes 0..3 / 4 / 5 of the Y word
-//         of row m, or row m of the row parameters (cfg_y_prm) (exp0 = LUT
+//         of row m, or row m of the row parameters (cfg_y_prm) (exp0 = table
 //         words 0..255): the second half of softmax
 //   ARITH (modes 5 ADD, 6 MUL, 7 SQD) out[m][c] = g(v), with
 //           v = H0[x] + H1[y]        (5: ADD / SUB)
@@ -29,7 +28,7 @@
 //                                     within 18 bits)
 //         and g(v) = (number of thresholds t[j] <= v) - 128, t[0..254]
 //         non-decreasing: a monotone requantization as a sorted table. H0,
-//         H1 (int32, 256 each) and t come from the LUT writes of words
+//         H1 (int32, 256 each) and t come from the table writes of words
 //         0..255, 256..511 and 512..766 (LOAD_A to the table, 768 words);
 //         the driver derives them from the op's 256 x 256 table and checks
 //         every pair (sw/project/elementwise_lut.cc). 8 elements / cycle.
@@ -40,7 +39,6 @@
 // and stay until the next STAT job.
 //
 //   A buffer --(X word, Y word per 16-column group)--> group slot
-//     LUT: 2 lookups / cycle --> LUT (16K x 32b, 2 read ports)
 //     COPY: the X word, 4 bytes / cycle;  RSUM / STAT pass 0: 16 bytes / cycle
 //     ARITH: 8 lanes, H0 / H1 (LUTRAM) --> combine --> 8-level threshold
 //            search (one LUTRAM level per stage) --> 8 bytes / cycle
@@ -57,10 +55,8 @@
 //   col   [C]     rstep = 0,            cstep = 1   (one row, every m)
 //   row   [R][1]  rstep = 1,            cstep = 0   (byte 0, every c)
 //   scalar        rstep = 0,            cstep = 0
-// LUT mode index: {x ^ 0x80, y ^ 0x80}; LUT word = index[15:2], byte =
-// index[1:0]. STAT / OUT read whole LUT words.
 // out_data:
-//   LUT / COPY / OUT: out[m][16g + 4w + i] in byte i, in order m, g, w
+//   COPY / OUT: out[m][16g + 4w + i] in byte i, in order m, g, w
 //     (w = 0..3); columns >= C are padding (the writer drops them)
 //   RSUM: 4 words per row, word 0 = the sum (the writer keeps N = 4 bytes)
 //   STAT: 4 words per row, word 0 = the sum, word 1 = mx (N = 8 bytes)
@@ -72,11 +68,10 @@
 // overlap: X of the next group is read with the Y data of this one (F_D),
 // its data held in fx_r, and the Y read waits until the slot is free; with
 // none (COPY, RSUM, STAT, OUT with cfg_y_prm) X read and X data. STAT
-// fetches each row twice (pass 0: max, pass 1: sum). Per group: LUT 8
-// cycles (pair p = elements 2p, 2p + 1), COPY / STAT pass 1 / OUT 4, ARITH
-// 2 (8 elements, 2 words, per issue), RSUM / STAT pass 0 1 (+ 1 cycle to
-// reduce). LUT data returns 2 cycles after the address; ARITH bytes AR_N =
-// 12; OUT bytes SM_N = 5. ARITH runs at 8 bytes / cycle only when the
+// fetches each row twice (pass 0: max, pass 1: sum). Per group: COPY /
+// STAT pass 1 / OUT 4 cycles, ARITH 2 (8 elements, 2 words, per issue),
+// RSUM / STAT pass 0 1 (+ 1 cycle to reduce). ARITH bytes AR_N = 12; OUT
+// bytes SM_N = 5. ARITH runs at 8 bytes / cycle only when the
 // consumer takes 2 words a cycle (out_ready2: EW_RUN to the A buffer).
 //
 //   | Fetch  | Work                                | Event -> next         |
@@ -94,11 +89,11 @@
 // Contract
 //   1. Work: the mode's output for the R x C tile.
 //   2. Acceptance: start is a pulse while busy is low (config sampled).
-//   3. Stability: A buffer and LUT stay while busy.
+//   3. Stability: A buffer and the lane tables stay while busy.
 //   4. Timing: see above; out_valid / out_ready is a valid-ready stream of
 //      words; out_valid2 / out_ready2 (with out_ready) takes 2 words at once.
 //   5. Done: done pulses once, after the last output left the FIFO.
-//   6. Reset: back to idle; the LUT keeps its contents.
+//   6. Reset: back to idle; the lane tables keep their contents.
 //
 // Author: final project NPU
 // History: 2026-12-11  first version (LUT)
@@ -111,6 +106,8 @@
 //                      in / out (EW_RUN to the A buffer)
 //          2026-12-13  RSUM through the thresholds (cfg_thr)
 //          2026-12-17  row-sum RAM (rs_we) and RSUM from it (cfg_frs)
+//          2026-12-18  LUT mode (the 64 KiB table) removed: every binary op
+//                      the driver runs is ARITH
 //////////////////////////////////////////////////////////////////////////////////
 
 
@@ -125,7 +122,7 @@ module NPU_EwCore #(
 
   // Job
   input                     start,              // Pulse: run one tile
-  input      [2:0]          cfg_mode,           // LUT / COPY / RSUM / STAT / OUT / ARITH x3
+  input      [2:0]          cfg_mode,           // COPY / RSUM / STAT / OUT / ARITH x3 (1 .. 7)
   input      [M_W-1:0]      cfg_rows,           // R (>= 1)
   input      [11:0]         cfg_cols,           // C (1 .. 2048, 0 = 2048)
   input      [CB_W-1:0]     cfg_cb,             // ceil(C / 16) (>= 1)
@@ -142,7 +139,8 @@ module NPU_EwCore #(
   output                    busy,               // a job runs
   output reg                done,               // Pulse: job finished
 
-  // LUT write (from the loader, LOAD_A to the table)
+  // Table write (from the loader, LOAD_A to the table; words >= 1024 are
+  // dropped)
   input                     lut_we,             // write one word
   input      [13:0]         lut_waddr,          // word
   input      [31:0]         lut_wdata,
@@ -172,8 +170,7 @@ module NPU_EwCore #(
                    F_Y    = 2'd2,
                    F_D    = 2'd3;
 
-  localparam [2:0] MD_LUT  = 3'd0,
-                   MD_COPY = 3'd1,
+  localparam [2:0] MD_COPY = 3'd1,
                    MD_RSUM = 3'd2,
                    MD_STAT = 3'd3,
                    MD_OUT  = 3'd4,
@@ -183,7 +180,6 @@ module NPU_EwCore #(
 
   localparam FIFO_AW = 5;                       // 32 words, two banks (even / odd)
   localparam FIFO_D  = 1 << FIFO_AW;
-  localparam LK_N    = 6;                       // lookup pipeline stages
   localparam AR_N    = 12;                      // ARITH pipeline stages
   localparam SM_N    = 5;                       // softmax lane pipeline stages
   localparam PRM_D   = 1 << M_W;                // row parameter entries
@@ -201,13 +197,12 @@ module NPU_EwCore #(
   reg                  frs_r;                   // RSUM: sums from the row-sum RAM (with thr_r)
   reg                  tset_r;                  // lane table set of the job
 
-  wire                 md_lut  = (mode_r == MD_LUT);
   wire                 md_copy = (mode_r == MD_COPY);
   wire                 md_rsum = (mode_r == MD_RSUM);
   wire                 md_stat = (mode_r == MD_STAT);
   wire                 md_out  = (mode_r == MD_OUT);
   wire                 md_ar   = (mode_r == MD_AADD) || (mode_r == MD_AMUL) || (mode_r == MD_ASQD);
-  wire                 need_y  = md_lut || md_ar || (md_out && !yprm_r);   // fetch the Y word
+  wire                 need_y  = md_ar || (md_out && !yprm_r);   // fetch the Y word
 
   // ---------------- fetch ----------------
   reg  [1:0]           fs_cs, fs_ns;
@@ -246,7 +241,7 @@ module NPU_EwCore #(
   reg  [15:0]          cok_r;                   // valid columns of the group
   reg                  cpass_r, cend_r;
   reg                  cvalid_r;
-  reg  [2:0]           sub_r;                   // pair (LUT / STAT / OUT) or word (COPY)
+  reg  [2:0]           sub_r;                   // issue (ARITH / STAT / OUT) or word (COPY)
 
   // ---------------- out FIFO ----------------
   reg  [31:0]          fifo0 [0:FIFO_D/2-1];    // words at even positions
@@ -270,7 +265,6 @@ module NPU_EwCore #(
   wire [31:0]          rc_scale;
   wire [5:0]           rc_shift;
 
-  reg  [LK_N-1:0]      lk_v_r;                  // lookup pipeline valid
   reg  [AR_N-1:0]      ar_v_r;                  // ARITH pipeline valid
   reg  [4:0]           ar_fly_r;                // ARITH issues (2 words each) not yet pushed
   reg  [SM_N-1:0]      sm_v_r;                  // softmax lane pipeline valid
@@ -382,8 +376,6 @@ module NPU_EwCore #(
   reg  signed [11:0]   red_sum_r;
 
   // ---------------- group progress per mode ----------------
-  wire                 room_lk  = (fifo_cnt <= FIFO_D - 6);     // <= 3 words in flight
-  wire                 issue    = cvalid_r && md_lut && room_lk;
   // STAT pass 1 / OUT: 4 elements per issue on the lane tables
   wire                 sm_issue = cvalid_r && ((md_stat && cpass_r && !drain_r &&
                                   emit_r == 3'd0 && !red_v_r) ||
@@ -399,7 +391,7 @@ module NPU_EwCore #(
                                   (!cend_r || ((emit_r == 3'd0) && !thr_busy_r &&
                                                !(red_v_r && red_end_r)));
   wire                 st0_take = cvalid_r && md_stat && !cpass_r;
-  wire                 grp_end  = (issue && sub_r == 3'd7) || (cpush && sub_r == 3'd3) ||
+  wire                 grp_end  = (cpush && sub_r == 3'd3) ||
                                   (ar_issue && sub_r == 3'd1) || (sm_issue && sub_r == 3'd3) ||
                                   rs_take || st0_take;
   wire                 load_cur = nvalid_r && (!cvalid_r || grp_end);
@@ -424,7 +416,7 @@ module NPU_EwCore #(
     if (!rst_n) begin
       job_r        <= 1'b0;
       done         <= 1'b0;
-      mode_r       <= MD_LUT;
+      mode_r       <= MD_COPY;
       rows_r       <= {M_W{1'b0}};
       cols_r       <= 13'd0;
       cb_r         <= {CB_W{1'b0}};
@@ -459,7 +451,7 @@ module NPU_EwCore #(
       if (f_end || fr_last) begin
         fetch_done_r <= 1'b1;
       end
-      if (job_r && fetch_done_r && !nvalid_r && !cvalid_r && lk_v_r == {LK_N{1'b0}} &&
+      if (job_r && fetch_done_r && !nvalid_r && !cvalid_r &&
           ar_v_r == {AR_N{1'b0}} && sm_v_r == {SM_N{1'b0}} && !rc_busy &&
           emit_r == 3'd0 && !drain_r && !red_v_r && !thr_busy_r && !fr_rd_r && !fr_v_r &&
           fifo_cnt == 0) begin
@@ -581,69 +573,11 @@ module NPU_EwCore #(
         cvalid_r <= 1'b0;
         sub_r    <= 3'd0;
       end
-      else if (issue || cpush || ar_issue || sm_issue) begin
+      else if (cpush || ar_issue || sm_issue) begin
         sub_r <= sub_r + 1'b1;
       end
     end
   end
-
-  // ---------------- lookup: 2 elements per cycle ----------------
-  wire [3:0]  e0 = {sub_r, 1'b0};
-  wire [3:0]  e1 = {sub_r, 1'b1};
-  wire [7:0]  x0 = xc_r ? cx_r[8*e0 +: 8] : cx_r[7:0];
-  wire [7:0]  x1 = xc_r ? cx_r[8*e1 +: 8] : cx_r[7:0];
-  wire [7:0]  y0 = yc_r ? cy_r[8*e0 +: 8] : cy_r[7:0];
-  wire [7:0]  y1 = yc_r ? cy_r[8*e1 +: 8] : cy_r[7:0];
-  wire [15:0] idx0 = {x0 ^ 8'h80, y0 ^ 8'h80};
-  wire [15:0] idx1 = {x1 ^ 8'h80, y1 ^ 8'h80};
-  wire [13:0] la0 = idx0[15:2];
-  wire [13:0] la1 = idx1[15:2];
-
-  // LUT: 16K x 32b true dual-port (one BRAM set): port A writes or reads at
-  // one address, port B only reads
-  reg  [31:0]  lut [0:16383];
-  reg  [31:0]  lq0_r, lq1_r;                    // BRAM outputs
-  reg  [31:0]  lr0_r, lr1_r;                    // output registers
-  wire [13:0]  lut_addr_a = lut_we ? lut_waddr : la0;
-
-  always @(posedge clk) begin
-    if (lut_we)
-      lut[lut_addr_a] <= lut_wdata;
-    lq0_r <= lut[lut_addr_a];
-  end
-
-  always @(posedge clk) begin
-    lq1_r <= lut[la1];
-  end
-
-  // side data along the pipeline: byte select, odd pair
-  reg  [1:0]   sel0_r [0:1];
-  reg  [1:0]   sel1_r [0:1];
-  reg  [LK_N-1:0] odd_r;
-
-  always @(posedge clk) begin
-    lr0_r     <= lq0_r;
-    lr1_r     <= lq1_r;
-    sel0_r[0] <= idx0[1:0];
-    sel1_r[0] <= idx1[1:0];
-    sel0_r[1] <= sel0_r[0];
-    sel1_r[1] <= sel1_r[0];
-  end
-
-  always @(posedge clk or negedge rst_n) begin
-    if (!rst_n) begin
-      lk_v_r <= {LK_N{1'b0}};
-      odd_r  <= {LK_N{1'b0}};
-    end
-    else begin
-      lk_v_r <= {lk_v_r[LK_N-2:0], issue};
-      odd_r  <= {odd_r[LK_N-2:0], sub_r[0]};
-    end
-  end
-
-  // stage 2 (lk_v_r[1]): LUT data
-  wire [7:0] r0 = lr0_r[8*sel0_r[1] +: 8];
-  wire [7:0] r1 = lr1_r[8*sel1_r[1] +: 8];
 
   // STAT: row sum of acc[k] over valid columns, and the row record
   assign rc_start = md_stat && drain_r && (sm_v_r[1:0] == 2'b00) && !rc_busy;
@@ -745,7 +679,7 @@ module NPU_EwCore #(
   );
 
   // ---------------- ARITH: tables, combine, threshold search ----------------
-  // parameter words (LUT writes): 0..255 H0, 256..511 H1, 512..766 t[0..254]
+  // parameter words (table writes): 0..255 H0, 256..511 H1, 512..766 t[0..254]
   // t is stored as a search tree, one RAM per level and lane (levels 6, 7:
   // block RAM; the rest LUTRAM): t[j] with
   // p = j + 1 = (2n + 1) * 2^(7 - s) sits at level s, node n.
@@ -927,18 +861,11 @@ module NPU_EwCore #(
   end
 
   // ---------------- word assembly and out FIFO ----------------
-  reg  [15:0] half_r;                           // bytes 0..1 of the word
-  wire        pv    = md_lut && lk_v_r[1];
-  wire        podd  = odd_r[1];
-  wire [7:0]  pb0   = r0;
-  wire [7:0]  pb1   = r1;
-  wire        ppush = pv && podd;
   assign      epush = (emit_r != 3'd0) && (fifo_cnt < FIFO_D);
   wire [31:0] eword = (emit_r == 3'd4) ? ew0_r : (emit_r == 3'd3) ? ew1_r : 32'd0;
   wire        arpush = ar_v_r[AR_N-1];          // two words: ar_word[31:0], then [63:32]
-  wire        push  = ppush || cpush || epush || smpush;               // one word
-  wire [31:0] pword = ppush  ? {pb1, pb0, half_r} :
-                      cpush  ? cx_r[32*sub_r[1:0] +: 32] :
+  wire        push  = cpush || epush || smpush;                        // one word
+  wire [31:0] pword = cpush  ? cx_r[32*sub_r[1:0] +: 32] :
                       smpush ? sm_word : eword;
   wire        pop2  = out_valid2 && out_ready2 && out_ready;
   wire        pop   = out_valid && out_ready;
@@ -954,7 +881,6 @@ module NPU_EwCore #(
   wire               we_o  = arpush || (push && wp_r[0]);
 
   always @(posedge clk) begin
-    if (pv && !podd) half_r <= {pb1, pb0};
     if (we_e) fifo0[wa_e] <= wd_e;
     if (we_o) fifo1[wa_o] <= wd_o;
   end

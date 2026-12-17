@@ -125,23 +125,7 @@ module tb_npu_ew;
     end
   endtask
 
-  // ---------------- table ----------------
-  reg [7:0] tbl [0:65535];
-  integer t_tab;
-
-  task load_table(input integer seed);
-    integer i, s;
-    begin
-      s = seed;
-      for (i = 0; i < 65536; i = i + 1) begin
-        tbl[i] = $urandom(s);
-        u_mem.mem[T_AT + i] = tbl[i];
-      end
-      cmd_ok(7'h00, 256, (16 << 16) | 256, t_tab);
-      cmd_ok(7'h05, 0, 0, t_tab);
-      cmd_ok(7'h10, BASE + T_AT, 32'd3, t_tab);      // table, coherence
-    end
-  endtask
+  integer t_tab;                                // table LOAD_A cycles
 
   // ---------------- operands ----------------
   // operand of mode md for an R x C output: source rows / length (bytes)
@@ -192,7 +176,7 @@ module tb_npu_ew;
   endtask
 
   // ---------------- ARITH parameters ----------------
-  integer ew_mode = 0;                          // 0 LUT, 5 / 6 / 7 ARITH
+  integer ew_mode = 5;                          // 5 / 6 / 7 ARITH
   integer ah0 [0:255], ah1 [0:255], ath [0:254];
 
   function integer ar_v(input integer op, input [7:0] x, input [7:0] y);
@@ -274,7 +258,7 @@ module tb_npu_ew;
         if (pos >= 0 && m < R && c < C) begin
           x    = op_val(X_AT + x_off, mx, m, c, (mx == FULL) ? ldx : 0, C);
           y    = op_val(Y_AT + y_off, my, m, c, 0, C);
-          want = (ew_mode != 0) ? ar_out(ew_mode, x, y) : tbl[{x ^ 8'h80, y ^ 8'h80}];
+          want = ar_out(ew_mode, x, y);
           if (u_mem.mem[O_AT + i] !== want) begin
             case_err = case_err + 1;
             if (case_err <= 5)
@@ -345,7 +329,7 @@ module tb_npu_ew;
         if (i < R * C) begin
           x    = u_mem.mem[X_AT + i];
           y    = u_mem.mem[Y_AT + i];
-          want = (ew_mode != 0) ? ar_out(ew_mode, x, y) : tbl[{x ^ 8'h80, y ^ 8'h80}];
+          want = ar_out(ew_mode, x, y);
         end
         else begin
           want = i * 37 + 5;
@@ -1205,8 +1189,14 @@ module tb_npu_ew;
     if (res !== ERR) begin errors = errors + 1; $display("ERROR: EW shape 0 accepted"); end
     cmd(7'h16, BASE + O_AT, 0, res, t_set);
     if (res !== ERR) begin errors = errors + 1; $display("ERROR: EW_RUN after a bad shape: %h", res); end
+    // mode 0 (the LUT mode, removed) is refused
+    cmd(7'h06, 1, 16, res, t_set);
+    if (res !== ERR) begin errors = errors + 1; $display("ERROR: EW mode 0 accepted"); end
+    cmd(7'h16, BASE + O_AT, 0, res, t_set);
+    if (res !== ERR) begin errors = errors + 1; $display("ERROR: EW_RUN in mode 0: %h", res); end
 
-    load_table(11);
+    // operand addressing (ARITH ADD, then MUL)
+    load_arith(5);
     //       R    C    x     y     x_off y_off o_off ldx ldo
     run_case(125, 512, FULL, FULL, 0,    0,    0,    0,   0);     // residual ADD
     run_case(125, 512, FULL, ROW,  3,    1,    5,    0,   0);     // x - mean
@@ -1217,7 +1207,7 @@ module tb_npu_ew;
     run_case(60,  125, FULL, SCAL, 0,    5,    1,    0,   0);     // * scalar
     run_case(1,   125, SCAL, COL,  2,    0,    0,    0,   0);     // scalar - mask
     run_case(37,  19,  SCAL, FULL, 0,    9,    6,    0,   0);
-    load_table(29);
+    load_arith(6);
     run_case(33,  100, FULL, ROW,  5,    0,    0,    130, 120);   // strided source and output
     run_case(9,   16,  FULL, FULL, 1,    1,    1,    0,   0);
     run_case(1,   1,   SCAL, SCAL, 0,    0,    3,    0,   0);
@@ -1256,7 +1246,6 @@ module tb_npu_ew;
     u_mem.stall_pct = 0;
     load_arith(5);
     run_toa(1, 2048, FULL, 1, 0);
-    ew_mode = 0;
 
     // COPY / RSUM / STAT + OUT
     u_mem.stall_pct = 20;

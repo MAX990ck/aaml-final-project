@@ -1,7 +1,7 @@
 // Host functional model of the NPU (NPU.v): settings, LOAD_A (A buffer /
 // table), LOAD_B (two banks), LOAD_Q, RUN (C = A * B with the zero-point
 // offsets, bias and MultiplyByQuantizedMultiplier, as NPU_GemmCore / PPU),
-// EW_RUN modes LUT, COPY, RSUM, ARITH 5..7, output to memory or to the A
+// EW_RUN modes COPY, RSUM, ARITH 5..7 (mode 0 refused), output to memory or to the A
 // buffer (rs2[3]). STAT and OUT return NPU_ERR (the driver then uses the CPU).
 // Replaces app/software_cfu.cc in the host build (-DNPU_HOST_MODEL=1).
 #include <stdint.h>
@@ -16,7 +16,7 @@
 namespace {
 const uint32_t kErr = 0xfffffffdu;
 uint8_t A[8192][16];
-uint8_t LUT[65536];            // 16K words, little-endian bytes
+uint8_t LUT[65536];            // table LOAD_A staging (words >= 1024 are dropped)
 uint32_t m_ = 0, k_ = 0, n_ = 0, ld_ = 0, cst_ = 0;
 uint32_t er_ = 0, ec_ = 0, em_ = 0;
 uint32_t xb_ = 0, xr_ = 0, xc_ = 0, yb_ = 0, yr_ = 0, yc_ = 0, yp_ = 0;
@@ -48,6 +48,7 @@ int32_t rsr_[1024];
 uint32_t EwRun(uintptr_t rs1, uint32_t rs2) {
   const uint32_t R = er_, C = ec_ ? ec_ : 2048, mode = em_;
   tset_ = (rs2 >> 5) & 1;
+  if (mode == 0) return kErr;                  // no LUT mode (as SET_EWSHAPE)
   if (mode == 4 && !yp_) return kErr;          // OUT with Y parameters: not modelled
   const uint32_t cb = (C + 15) / 16;
   const bool toa = (rs2 & 8) != 0;
@@ -101,8 +102,7 @@ uint32_t EwRun(uintptr_t rs1, uint32_t rs2) {
     for (uint32_t c = 0; c < cb * 16; ++c) {
       const uint8_t x = Op(xb_, xr_, xc_, m, c), y = Op(yb_, yr_, yc_, m, c);
       uint8_t o = 0;
-      if (mode == 0) o = LUT[((x ^ 0x80u) << 8) | (y ^ 0x80u)];
-      else if (mode == 1) o = x;
+      if (mode == 1) o = x;
       else {
         const int32_t p = LutWord(x ^ 0x80), q = LutWord(256 + (y ^ 0x80));
         const int32_t v = mode == 6 ? (int32_t)((uint32_t)p * (uint32_t)q)
@@ -154,7 +154,7 @@ uint32_t Npu(uint32_t f7, uintptr_t rs1, uintptr_t rs2) {
     case 0x05: ld_ = (uint32_t)rs1; cst_ = (uint32_t)rs2; return 0;
     case 0x06:
       er_ = (uint32_t)rs1; ec_ = rs2 & 0xffff; em_ = (rs2 >> 16) & 7;
-      return (er_ >= 1 && er_ <= 1023 && ec_ >= 1 && ec_ <= 2048) ? 0 : kErr;
+      return (er_ >= 1 && er_ <= 1023 && ec_ >= 1 && ec_ <= 2048 && em_ != 0) ? 0 : kErr;
     case 0x07: xb_ = rs1 & 0x1fff; xr_ = rs2 & 0x1fff; xc_ = (rs2 >> 16) & 1; return 0;
     case 0x08: yb_ = rs1 & 0x1fff; yr_ = rs2 & 0x1fff; yc_ = (rs2 >> 16) & 1; yp_ = (rs2 >> 17) & 1; return 0;
     case 0x10: {

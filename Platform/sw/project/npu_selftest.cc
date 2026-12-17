@@ -148,21 +148,6 @@ bool RunCase(const Case& c) {
 }
 
 // ---------------- elementwise ----------------
-struct EwCase {
-  const char* name;
-  int R, C, mx, my;
-};
-
-const EwCase kEwCases[] = {
-    {"ew  full + full  125x512", 125, 512, npu::kEwFull, npu::kEwFull},
-    {"ew  full + row   125x512", 125, 512, npu::kEwFull, npu::kEwRow},
-    {"ew  row  x col   125x512", 125, 512, npu::kEwRow, npu::kEwCol},
-    {"ew  col  - full  125x512", 125, 512, npu::kEwCol, npu::kEwFull},
-    {"ew  full + col   500x125", 500, 125, npu::kEwFull, npu::kEwCol},
-    {"ew  full * scal  500x125", 500, 125, npu::kEwFull, npu::kEwScalar},
-    {"ew  odd          37x19", 37, 19, npu::kEwScalar, npu::kEwFull},
-};
-
 inline int8_t EwVal(const int8_t* p, int mode, int r, int c, int C) {
   switch (mode) {
     case npu::kEwFull: return p[r * C + c];
@@ -170,38 +155,6 @@ inline int8_t EwVal(const int8_t* p, int mode, int r, int c, int C) {
     case npu::kEwCol: return p[c];
     default: return p[0];
   }
-}
-
-bool RunEwCase(const EwCase& c, const int8_t* tab) {
-  const int R = c.R, C = c.C;
-  int8_t* x = g_a;
-  int8_t* y = g_bnk;
-  for (int i = 0; i < R * C; ++i) { x[i] = Rnd8(); y[i] = Rnd8(); }
-  uint32_t t0 = perf_get_mcycle();
-  for (int r = 0; r < R; ++r)
-    for (int k = 0; k < C; ++k) {
-      const uint8_t a = (uint8_t)EwVal(x, c.mx, r, k, C), b = (uint8_t)EwVal(y, c.my, r, k, C);
-      g_ref[r * C + k] = tab[((a ^ 0x80u) << 8) | (b ^ 0x80u)];
-    }
-  uint32_t t1 = perf_get_mcycle();
-  memset(g_out, 0x5a, sizeof(g_out));
-  npu::EwJob j;
-  j.table = tab;  j.x = x;  j.x_mode = c.mx;  j.y = y;  j.y_mode = c.my;
-  j.out = g_out;  j.R = R;  j.C = C;
-  uint32_t t2 = perf_get_mcycle();
-  const bool ok = npu::Ew(j);
-  uint32_t t3 = perf_get_mcycle();
-  int bad = 0, first = -1;
-  for (int i = 0; i < R * C; ++i)
-    if (g_out[i] != g_ref[i]) { if (first < 0) first = i; ++bad; }
-  for (int i = R * C; i < (int)sizeof(g_out) && i < R * C + 64; ++i)
-    if (g_out[i] != 0x5a) ++bad;
-  printf("  %-34s %s  npu %9u cyc  cpu %10u cyc", c.name, (ok && bad == 0) ? "PASS" : "FAIL",
-         (unsigned)(t3 - t2), (unsigned)(t1 - t0));
-  if (!ok) printf("  (NPU error)");
-  if (bad && first >= 0) printf("  %d wrong, first at %d: npu %d ref %d", bad, first, g_out[first], g_ref[first]);
-  printf("\n");
-  return ok && bad == 0;
 }
 
 // ---------------- ARITH modes ----------------
@@ -214,6 +167,10 @@ const ArCase kArCases[] = {
     {"ew  arith add full + full 125x512", NPU_EWM_AADD, 125, 512, npu::kEwFull, npu::kEwFull},
     {"ew  arith mul row  x col  125x512", NPU_EWM_AMUL, 125, 512, npu::kEwRow, npu::kEwCol},
     {"ew  arith sqd full - row  125x512", NPU_EWM_ASQD, 125, 512, npu::kEwFull, npu::kEwRow},
+    {"ew  arith add col  - full 125x512", NPU_EWM_AADD, 125, 512, npu::kEwCol, npu::kEwFull},
+    {"ew  arith add full + col  500x125", NPU_EWM_AADD, 500, 125, npu::kEwFull, npu::kEwCol},
+    {"ew  arith mul full * scal 500x125", NPU_EWM_AMUL, 500, 125, npu::kEwFull, npu::kEwScalar},
+    {"ew  arith add odd         37x19", NPU_EWM_AADD, 37, 19, npu::kEwScalar, npu::kEwFull},
 };
 
 alignas(32) int32_t g_ar[768];
@@ -257,7 +214,7 @@ bool RunArCase(const ArCase& c) {
   uint32_t t1 = perf_get_mcycle();
   memset(g_out, 0x5a, sizeof(g_out));
   npu::EwJob j;
-  j.table = nullptr;  j.arith = g_ar;  j.arith_mode = c.mode;
+  j.arith = g_ar;  j.arith_mode = c.mode;
   j.x = x;  j.x_mode = c.mx;  j.y = y;  j.y_mode = c.my;
   j.out = g_out;  j.R = R;  j.C = C;
   uint32_t t2 = perf_get_mcycle();
@@ -378,12 +335,6 @@ void npu_selftest(void) {
   for (int i = 0; i < n; ++i) pass += RunCase(kCases[i]) ? 1 : 0;
   int total = n;
   if (npu::EwSupported(1)) {
-    int8_t* tab = g_b;                         // 64 KiB of the B area
-    for (int i = 0; i < 65536; ++i) tab[i] = Rnd8();
-    npu::CacheClean(tab, 65536);
-    const int ne = (int)(sizeof(kEwCases) / sizeof(kEwCases[0]));
-    for (int i = 0; i < ne; ++i) pass += RunEwCase(kEwCases[i], tab) ? 1 : 0;
-    total += ne;
     const int na = (int)(sizeof(kArCases) / sizeof(kArCases[0]));
     for (int i = 0; i < na; ++i) pass += RunArCase(kArCases[i]) ? 1 : 0;
     total += na;

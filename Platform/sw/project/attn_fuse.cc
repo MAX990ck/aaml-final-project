@@ -548,7 +548,6 @@ int AttnEval(TfLiteContext* context, TfLiteNode* mul) {
   if ((z != s && Overlap(z, nz, s, nz)) || Overlap(z, nz, m, ModeBytes(m_mode, c->R, c->C)))
     return 0;
   npu::EwJob j;
-  j.table = nullptr;
   j.arith = c->blk;
   j.arith_mode = NPU_EWM_AADD;
   j.x = c->s_is_x ? s : m;

@@ -486,7 +486,7 @@ void BgOutWait(void) {
 // A buffer: the column / scalar operands once at word 0 (X, then Y), then
 // two regions for the row chunks' full / row operands (X, then Y): the
 // next chunk loads (async) while the current one runs (EwPipeline). The
-// table is loaded once per job (64 KiB, ~23 K cycles; ARITH 3 KiB).
+// ARITH block (3 KiB) is loaded once per job.
 
 bool EwSupported(int C) {
 // NPU_HOST_MODEL: a host build whose software_cfu_raw is a functional model
@@ -678,7 +678,7 @@ bool RowSums(const int8_t* in, int R, int C, int32_t* sums) {
 }
 
 bool Ew(const EwJob& j) {
-  if (!EwSupported(j.C) || j.R < 1) return false;
+  if (!EwSupported(j.C) || j.R < 1 || j.arith == nullptr) return false;
   const int cb = CeilDiv(j.C, 16);
   const int fx = EwFixWords(j.x_mode, cb), fy = EwFixWords(j.y_mode, cb);
   const int xw = EwRowWords(j.x_mode, cb), yw = EwRowWords(j.y_mode, cb);
@@ -696,10 +696,9 @@ bool Ew(const EwJob& j) {
   CacheClean(j.y, EwSpan(j.y_mode, j.R, j.C));
   CacheFlush(j.out, (uint32_t)(j.R * j.C));
 
-  // the table: LOAD_A of 256 x 256 to the table target, or the ARITH block
-  // (768 words: 3 rows of 1 KiB)
-  uint32_t r = j.arith ? LoadTable(j.arith, 3, 1024) : LoadTable(j.table, 256, 256);
-  const uint32_t mode = j.arith ? (uint32_t)j.arith_mode : NPU_EWM_LUT;
+  // the ARITH block (768 words: 3 rows of 1 KiB) to the lane tables
+  uint32_t r = LoadTable(j.arith, 3, 1024);
+  const uint32_t mode = (uint32_t)j.arith_mode;
   if (fx) r |= EwLoad(j.x, 1, j.x_mode == kEwCol ? j.C : 1, 0);
   if (fy) r |= EwLoad(j.y, 1, j.y_mode == kEwCol ? j.C : 1, fx);
   if (r != 0) return false;

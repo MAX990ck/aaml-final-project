@@ -1,6 +1,6 @@
 # NPU RTL 閱讀指南：Final Project（BERT-Medium INT8 GEMM NPU）
 
-這份文件對照本目錄目前的 RTL。NPU 負責 BERT 的 FULLY_CONNECTED 與 BATCH_MATMUL：16×16 weight-stationary systolic array（pack2，一顆 DSP48E1 算兩個 PE），硬體 requant（PPU），2-D DMA，以及硬體 zero-point 項。另外有 elementwise 查表引擎（ADD / SUB / MUL / SQUARED_DIFFERENCE：out = T[x][y]，T 是 Prepare 時建好的 256×256 表）。
+這份文件對照本目錄目前的 RTL。NPU 負責 BERT 的 FULLY_CONNECTED 與 BATCH_MATMUL：16×16 weight-stationary systolic array（pack2，一顆 DSP48E1 算兩個 PE），硬體 requant（PPU），2-D DMA，以及硬體 zero-point 項。另外有 elementwise / row 引擎（ADD / SUB / MUL / SQUARED_DIFFERENCE 用 ARITH 形式：兩個 256 項的表加一組遞增門檻，driver 在 Prepare 推出並驗證；另有 COPY、row sum、softmax）。
 
 ## 1. 模組
 
@@ -15,7 +15,7 @@ NPU.v                         指令 decode、top FSM（IDLE/PREP/SPAN/COH/EXEC/
 ├── NPU_TileLoader.v          4-byte group → buffer 位址（A、B n-major、B k-major、Q）；row / column sum
 ├── NPU_OutWriter.v           結果逐列寫回（丟掉 padding 欄；列與列之間不等 write response）
 │   └── NPU_VectorWriter.v    任意對齊、WSTRB、burst 分段
-├── NPU_EwCore.v              elementwise / row 引擎：LUT、COPY、RSUM、softmax STAT / OUT、ARITH（ADD / MUL / SQD）→ 輸出 FIFO
+├── NPU_EwCore.v              elementwise / row 引擎：COPY、RSUM、softmax STAT / OUT、ARITH（ADD / MUL / SQD）→ 輸出 FIFO
 │   └── NPU_SmRecip.v         softmax 每列倒數：GetReciprocal（gemmlowp 牛頓法）同一套 int32 步驟，31 cycles
 ├── NPU_CohMaint.v            一段位址 → D-cache clean / flush（16 條 line 以上改用 set walk）
 └── AXI4_Master_Interface.v   唯一的 AXI master（讀、寫各最多 2 個 burst 在途，讀寫互不等待）
@@ -41,14 +41,14 @@ Elementwise / row 引擎（`NPU_EwCore`，SET_EWSHAPE `rs2[18:16]` 選模式）�
 
 | 模式 | 輸出 | 用途 |
 |---|---|---|
-| 0 LUT | out = T[x][y]（64 KiB 表） | ADD / SUB / MUL / SQUARED_DIFFERENCE |
+| 0 | 不是模式：SET_EWSHAPE 與 EW_RUN 回 NPU_ERR（原本的 64 KiB 查表模式，已移除） | |
 | 1 COPY | out = x（搭配運算元定址選列、輸出列距） | RESHAPE、TRANSPOSE (0,2,1,3) |
 | 2 RSUM | 每列 int32 加總 | MEAN（除法和 round 由 CPU 照 reference 做） |
 | 3 STAT | 每列 {Σ acc[max−x], max}（表 = exp0[256]、acc[256]）；同時用硬體算 GetReciprocal(sum)，{scale, shift, max} 存進內部列參數（LUTRAM，1024 列） | softmax 前半 |
 | 4 OUT | clamp(RDivByPOT(SRDHM(scale, exp0[max−x]), shift) − 128)，每列參數取自內部列參數（SET_EWY rs2[17]）或 Y | softmax 後半 |
 | 5 / 6 / 7 ARITH | g(v)，v = H0[x] + H1[y] / H0[x]·H1[y] / (H0[x] − H1[y])²；g(v) = #{t[j] ≤ v} − 128 | ADD、SUB / MUL / SQUARED_DIFFERENCE（每 cycle 8 個元素；寫 DDR 時受 OutWriter 每 cycle 1 word 限制為 4 個；參數 3 KiB） |
 
-兩個運算元都先用 LOAD_A 放進 A buffer（`rs2[28:16]` 指定起始 word），每個運算元用 base / 列步長 / 欄步長描述，涵蓋 full、每列一個（row）、每欄一個（col）、scalar。表用 LOAD_A（`rs2[1]`，shape 256×256）寫進 16K×32 的查表 BRAM。ARITH 的參數（H0、H1 各 256 個 int32，255 個遞增門檻）也走同一條路（768 word，shape 3×1024），每個 lane 各存一份在 LUTRAM；driver 在 Prepare 從 op 的 256×256 表推出這三組數，對全部 65536 組輸入驗證完全相同才使用，否則照用查表。
+兩個運算元都先用 LOAD_A 放進 A buffer（`rs2[28:16]` 指定起始 word），每個運算元用 base / 列步長 / 欄步長描述，涵蓋 full、每列一個（row）、每欄一個（col）、scalar。ARITH 的參數（H0、H1 各 256 個 int32，255 個遞增門檻）用 LOAD_A 寫表（`rs2[1]`，768 word，shape 3×1024），每個 lane 各存一份在 LUTRAM（門檻較深的兩層在 BRAM）；表 word 只有 0..1023 有效，其餘丟掉。driver 在 Prepare 從 op 的量化參數直接推出這三組數（或從 CPU 建的 256×256 表推出），對全部 65536 組輸入驗證完全相同才交給 NPU；推不出來的 op 由 CPU 查表算（BERT 裡沒有這種 op）。
 
 Coherence：一段範圍不到 16 條 line 時逐條 clean / flush（約 40 cycle / line）；16 條以上改由 D-cache 自己把 512 個 set 走一遍（約 520 cycle 加上 dirty line 的寫回），只處理位址在範圍內的 line，結果和逐條做相同。NPU 與 CPU 之間沿用原本的 coherence 線，用位址低 2 bit 當 opcode（0 單條、1 設範圍終點、2 walk），所以 block design 不用改。
 
@@ -65,7 +65,7 @@ Coherence：一段範圍不到 16 條 line 時逐條 clean / flush（約 40 cycl
 | 06 | SET_EWSHAPE | R（1..1023） | [15:0] C（1..2048）、[18:16] 模式（0..7）；不合回傳 `0xffff_fffd` |
 | 07 / 08 | SET_EWX / SET_EWY | 運算元起始 A word | `{cstep[16], rstep[12:0]}`；SET_EWY [17] = 1：OUT 用上一個 STAT 算好的列參數，不讀 Y |
 | 09 | PERF | 計數器編號 0..15（見 `NPU.v`「Performance counters」、`npu_final.h` `NPU_PC_*`），回傳該計數器 | [0] = 1：讀完後全部清零 |
-| 10 | LOAD_A | A 位址 | [0] coherence、[1] 寫查表、[3] R bank（列修正項寫到 R 的第 512 列起；M ≤ 512）、[28:16] 起始 A word（寫查表時為起始表 word ÷ 4；128 = 只載 ARITH 門檻，表 word 512..766）；[2] async（A 或查表）、查表時 [4] 為 lane table set（ping-pong：載入一組時 EW 用另一組）、[5] 寫 A 時宣告只寫其他工作不用的 A word（不佔資源表的 A；背景 RUN 讀自己的區域，由 driver 保證不重疊） |
+| 10 | LOAD_A | A 位址 | [0] coherence、[1] 寫 EW 表、[3] R bank（列修正項寫到 R 的第 512 列起；M ≤ 512）、[28:16] 起始 A word（寫 EW 表時為起始表 word ÷ 4；128 = 只載 ARITH 門檻，表 word 512..766）；[2] async（A 或 EW 表）、EW 表時 [4] 為 lane table set（ping-pong：載入一組時 EW 用另一組）、[5] 寫 A 時宣告只寫其他工作不用的 A word（不佔資源表的 A；背景 RUN 讀自己的區域，由 driver 保證不重疊） |
 | 11 | LOAD_B | B 位址 | [0] coherence、[1] = 1：K×N（k-major），0：N×K（n-major，FC filter）、[3] B bank、[4] CT slot 的 bit 1（drain behind：4 個 CT slot = {[4], [3]}）、[2] async（兩種排列都可：K×N 的欄和在 loader 內累加，不讀 CT）：載入一開始指令就完成，CPU 可以接著對另一個 bank 下 RUN；其他工作會等它做完，bus error 由下一個工作回報 |
 | 12 | LOAD_Q | Q 位址 | [0] coherence、[1] = 1：只有 N 個 int32 bias、[3] Q half（drain behind 用，兩份 Q 交替） |
 | 13 | RUN | C 位址 | [0] coherence（flush C）、[1] 第一個 K tile、[2] 最後一個 K tile（requant 並寫回）、[3] B bank、[4] drain behind：最後一個 K tile 的 drain 交給背景（C half [5]、Q half [5]、CT slot {[6], [3]}），指令在交接時就完成，下一個 tile 的 LOAD_B / LOAD_Q / RUN 可以接著下（只限另一個 half / CT slot，或寫另一個 R bank 的 LOAD_A；其他工作等 drain 寫完；drain 的 bus error 由下一個工作回報）、[7] 搭配 [4]：一樣在背景寫回，但指令等自己的 drain 寫完才完成（最後一塊用，計算仍和前一塊的寫回重疊）、[8] drain 讀的 R bank、[9] 搭配 [4]（不含 [7]），或沒有 [2]（K 切塊的中間塊，FFN K-split 用）：計算也放到背景，指令開始後就完成（STATUS bit 3 到交接為止）；不衝突的工作可同時進行（beside 的 EW_RUN、[5] 且寫另一個 R bank 的 LOAD_A、寫另一個 bank 的 LOAD_B） |
@@ -98,7 +98,7 @@ funct3 = 0 是 COMP（回傳 rs1 + rs2 + funct7）。
 | `sim/tb_tile_reader.v` | 2-D DMA，300 個隨機 tile（對齊、stride、padding），AXI latency 40 + 隨機 stall |
 | `sim/tb_npu.v` | 整顆 NPU，CPU 指令介面，FC / BMM 對 TFLM reference kernel |
 | `sim/tb_sm_recip.v` | NPU_SmRecip 對 4000 組向量（`sim/vectors/gen_recip_vectors.cc`：同一套步驟對 TFLM GetReciprocal 窮舉 1..2^31−1 全部相同） |
-| `sim/tb_npu_ew.v` | EwCore 全部模式：隨機查表 / broadcast、TRANSPOSE 兩種走法、row sum、softmax 兩段（tb 內 64-bit 模型；參數由 CPU 給或由硬體倒數）、ARITH 三種 |
+| `sim/tb_npu_ew.v` | EwCore 全部模式：ARITH 的運算元定址（full / row / col / scalar、strided）、mode 0 被拒、TRANSPOSE 兩種走法、row sum、softmax 兩段（tb 內 64-bit 模型；參數由 CPU 給或由硬體倒數）、ARITH 三種 |
 | `sim/tb_npu_fc.v` | 整層 FC 照 driver 的切法跑三次（同步 / async LOAD_B 雙 bank / 再加 drain behind），對 TFLM reference 比每個 byte，印出整層 cycle（`sim/vectors/gen_fc_vectors.cc`） |
 | `sim/soc_sim/` | 真 CPU RTL + D-cache coherence（含 set walk）+ NPU，跑 `npu_final.cc` driver（`main_sim.cc` GEMM、`main_ew.cc` elementwise、`main_dm.cc` copy / transpose / row sum / softmax） |
 
@@ -106,6 +106,8 @@ funct3 = 0 是 COMP（回傳 rs1 + rs2 + funct7）。
 
 **row terms 的列尾**：EW_RUN 寫回 A 並帶 row terms（rs2[7]）或列和（rs2[9]）時，只加總每列前 C 個 byte，padding 不算進去。原本用無號減法算「剩下幾欄」，超過列尾時會回繞，C = 40、41 這類列長會把 padding 算進去（ob ≠ 0 時 row terms 錯誤）。現在改成飽和減法，`tb_npu_ew` 的 `run_att` 測 C = 40、41、125。
 
-**table 載入不寫 R**：LOAD_A 寫查表時，loader 不再寫 R buffer。原本它和寫 A 一樣會算列和並寫 R = ob × 列和，但資源表沒有登記 R，可能蓋掉背景 drain 正在讀的 R。
+**table 載入不寫 R**：LOAD_A 寫 EW 表時，loader 不再寫 R buffer。原本它和寫 A 一樣會算列和並寫 R = ob × 列和，但資源表沒有登記 R，可能蓋掉背景 drain 正在讀的 R。
+
+**移除 LUT 模式（mode 0）**：64 KiB 的 `lut[]`（16K×32，約 16 個 RAMB36）、兩個讀口和 6 級查表 pipeline 拿掉了，資源表也少了 RS_LUT。driver 在 BERT 裡所有 binary op 都已用 ARITH（每 cycle 8 個元素，查表只有 2 個），LUT 模式在整個推論中執行 0 次，所以效能不變：49 個 FC / LN call 的 co-sim replay 輸出完全相同，cycle 只有一個從中段切開的 trace（第一個 EW_RUN 沒有 SET_EWSHAPE，兩版都回 NPU_ERR）差 300 cycle。
 
 `tb_npu_ew` 的 att 案例原本會失敗，原因是 testbench 的參考路徑在設定 B 的列距之前就先 LOAD_B，不是硬體錯誤，已修正。

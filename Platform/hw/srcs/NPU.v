@@ -42,9 +42,9 @@
 //                  dense), rs2 = bytes between C rows (0 = N)
 //   06 SET_EWSHAPE rs1 = R rows (1..1023), rs2[15:0] = C columns (1..2048),
 //                  rs2[18:16] = mode
-//                  (0 LUT, 1 COPY, 2 RSUM, 3 STAT, 4 OUT, 5 / 6 / 7 ARITH
-//                  ADD / MUL / SQD; NPU_EwCore.v) of the next EW_RUN; a bad
-//                  shape returns NPU_ERR (and so does EW_RUN)
+//                  (1 COPY, 2 RSUM, 3 STAT, 4 OUT, 5 / 6 / 7 ARITH ADD /
+//                  MUL / SQD; NPU_EwCore.v) of the next EW_RUN; a bad
+//                  shape or mode 0 returns NPU_ERR (and so does EW_RUN)
 //   07 SET_EWX     X operand of EW_RUN in the A buffer: rs1 = first word,
 //                  rs2 = {cstep[16], rstep[12:0]} (see NPU_EwCore.v)
 //   08 SET_EWY     Y operand, like SET_EWX; rs2[17] = 1: OUT takes each
@@ -111,7 +111,7 @@
 //   14 CACHE_CLEAN rs1 = address, rs2 = bytes (no rs2[0] flag)
 //   15 CACHE_FLUSH rs1 = address, rs2 = bytes
 //   16 EW_RUN      rs1 = out[0][0], row stride from SET_STRIDE rs2 (0 =
-//                  the row's bytes): R rows of C int8 (LUT / COPY / OUT),
+//                  the row's bytes): R rows of C int8 (COPY / OUT / ARITH),
 //                  of one int32 (RSUM), of two int32 (STAT); rs2[2] = 1:
 //                  run beside an async LOAD_A (the driver keeps the A words
 //                  of the two apart), else wait for it; rs2[3] = 1: write
@@ -133,7 +133,7 @@
 //                  (LayerNorm: MEAN of the ADD / SQD just written to A);
 //                  rs2[5] = lane table set (ARITH, softmax, thresholds): an
 //                  async LOAD_A to the table (rs2[1] | rs2[2], set rs2[4])
-//                  may run beside an EW_RUN of the other set (not LUT mode)
+//                  may run beside an EW_RUN of the other set
 //                  rs2[6] = 1: in the background: the command completes once
 //                  the job has started; jobs that share none of its resources
 //                  (a GEMM, loads into other A words: rs2[2] promises them)
@@ -508,7 +508,8 @@ module NPU (
     // SET_EWSHAPE check
     wire        ew_sh_ok = (c_rs1 >= 32'd1) && (c_rs1 <= 32'd1023) &&
                            (c_rs2[15:0] >= 16'd1) && (c_rs2[15:0] <= 16'd2048) &&
-                           (c_rs2[31:19] == 13'd0);                  // modes 0..7
+                           (c_rs2[18:16] != 3'd0) &&                 // modes 1..7
+                           (c_rs2[31:19] == 13'd0);
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -780,7 +781,7 @@ module NPU (
     wire         ew_job = (job_r == C_EW_RUN);
 
     // A writes: the loader's (A buffer at a_base_r; the EW table goes to the
-    // LUT), or an EW_RUN's output (ew_toa_r) or a RUN's C rows (ctoa_r).
+    // lane tables), or an EW_RUN's output (ew_toa_r) or a RUN's C rows (ctoa_r).
     // The output goes first (GemmCore port a_*, one or two banks); the
     // loader's writes wait in a skid (SK_D words) and go in the same cycle
     // when their bank is free (port l_*). The reader stops its groups
@@ -1138,7 +1139,7 @@ module NPU (
         .busy               (ew_busy),
         .done               (ew_done),
 
-        // LUT write (LOAD_A to the table)
+        // table write (LOAD_A to the table)
         .lut_we             (lut_we_r),
         .lut_waddr          (lut_waddr_r),
         .lut_wdata          (lut_wdata_r),
@@ -1442,11 +1443,10 @@ module NPU (
     // EwCore, OutWriter. State: the A buffer words (one bit: an async LOAD_A
     // writes them; a job with rs2[2] "beside" promises other words), B bank
     // b, CT slot s, C half h, Q half h, R bank r (both for M > 512), lane
-    // table set t, the 64 KiB LUT. Cache commands wait for all background
-    // work.
+    // table set t. Cache commands wait for all background work.
     localparam integer RS_LDR = 0, RS_CORE = 1, RS_EWC = 2, RS_WR = 3, RS_A = 4,
                        RS_BB = 5, RS_CT = 7, RS_CH = 11, RS_QH = 13, RS_RB = 15,
-                       RS_TS = 17, RS_LUT = 19, RS_WR2 = 20, RS_TOA = 21, RS_N = 22;
+                       RS_TS = 17, RS_WR2 = 19, RS_TOA = 20, RS_N = 21;
     reg  [RS_N-1:0] j_ex, j_rd, j_wr;                // the job in S_PREP
     reg  [RS_N-1:0] as_ex_r, as_rd_r, as_wr_r;       // the async load
     reg  [RS_N-1:0] bg_ex, bg_rd;                    // the drain behind
@@ -1463,7 +1463,6 @@ module NPU (
                 j_ex[RS_LDR] = 1'b1;
                 if (c_rs2[1]) begin                  // the EW table
                     j_wr[RS_TS + c_rs2[4]] = 1'b1;
-                    j_wr[RS_LUT]           = 1'b1;
                 end
                 else begin
                     if (!c_rs2[5]) j_wr[RS_A] = 1'b1;   // rs2[5]: other words than the jobs beside
@@ -1504,8 +1503,7 @@ module NPU (
                     j_rd[RS_A] = 1'b1;
                     if (c_rs2[3]) j_wr[RS_A] = 1'b1;
                 end
-                if (ew_mode_r == 3'd0) j_rd[RS_LUT] = 1'b1;
-                else                   j_rd[RS_TS + c_rs2[5]] = 1'b1;
+                j_rd[RS_TS + c_rs2[5]] = 1'b1;
                 if (!c_rs2[3]) j_ex[RS_WR2] = 1'b1;   // its own row writer (u_ow2)
                 else           j_ex[RS_TOA] = 1'b1;   // the A writer
                 if (c_rs2[3] && c_rs2[7]) j_wr[RS_RB + c_rs2[8]] = 1'b1;   // row terms
