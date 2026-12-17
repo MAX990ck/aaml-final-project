@@ -102,3 +102,20 @@ host 模型上 5 筆公開測資的輸出，和關閉 K-split 時逐 byte 相同
 
 **修改的檔案**
 `Platform/sw/project/ffn_ksplit.cc/.h`（新增）、`Platform/sw/project/npu_final.cc/.h`（`GemmKSplit`）、`Platform/sw/project/fc_npu.cc`、`Platform/sw/app/tflm_runner.cc`（`PROJECT_DIAG` 印 `ksplit_plans`、`ksplit_runs`）、`Platform/hw/srcs/NPU.v`、`Platform/hw/srcs/README.md`、`Platform/hw/sim/host_npu/npu_model.cc`（支援 K 切開的 RUN 與故障注入）、`Platform/hw/sim/host_npu/host_ln.cc`、兩個 host 驗證腳本加入 `ffn_ksplit.cc`
+
+### 優化：GEMM 換 block 時不再空等一拍
+
+**問題**
+NPU 的 GEMM 以 16×16 的權重 block 為單位計算。下一個 block 的權重在目前 block 計算時就已預載到 PE 的影子暫存器，但串流 FSM 每算完一個 block 的最後一列，都要先回到 ST_WAIT 一拍，才能接手下一個 block。M=125 的 GEMM 每個 block 因此多花 1 拍，例如每層 FFN Up 有 4096 個 block。
+
+**修改內容**
+`NPU_GemmSeq.v`：最後一列時，如果下一個 block 的權重已經預載完成（PL_FULL），就直接接上，下一拍從第 0 列開始。權重還沒好時照舊回 ST_WAIT。M 較小（約 41 以下）時預載本來就來不及，會自動走原本的路徑。
+
+**正確性**
+用真實 driver 錄下的 FFN Up → Down 命令，在 5 種 AXI 停頓與命令間隔下跑 RTL，修改前後的 8 MiB 記憶體都和預期零差異。`tb_gemm_core`、`tb_npu_fc`、`tb_npu` 全部通過。上板測試 5 筆公開測資，output[0] 和 output[1] 全部 PASS。post-route WNS +0.254 ns。
+
+**效果**
+5 筆公開測資總時間從 1089 ms 降到 1084 ms（70.83 M → 70.48 M cycles，每筆約少 70k cycles）。
+
+**修改的檔案**
+`Platform/hw/srcs/NPU_GemmSeq.v`

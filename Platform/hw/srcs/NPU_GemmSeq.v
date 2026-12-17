@@ -25,7 +25,10 @@
 //   | ST_IDLE  | wait for a job                  | start -> ST_WAIT           |
 //   | ST_WAIT  | wait for block b's weights      | PL_FULL -> ST_RUN          |
 //   | ST_RUN   | read A row m, tag it for C      | last row: more blocks ->   |
-//   |          |                                 | ST_WAIT, else ST_FLUSH     |
+//   |          |                                 | next block's row 0 if its  |
+//   |          |                                 | weights are PL_FULL, else  |
+//   |          |                                 | ST_WAIT; last block ->     |
+//   |          |                                 | ST_FLUSH                   |
 //   | ST_FLUSH | let the last rows reach C       | FLUSH cycles -> ST_HAND    |
 //   |          |                                 | (or ST_DONE)               |
 //   | ST_HAND  | wait for the drain FSM and      | d_free -> ST_DONE (hand    |
@@ -63,6 +66,8 @@
 //          2026-12-10  dr_m (row of the drain issue)
 //          2026-12-12  separate drain FSM, hand-over (drain behind the next
 //                      tile set)
+//          2026-12-17  take the next block on the last row (no ST_WAIT
+//                      cycle between blocks when its weights are ready)
 //////////////////////////////////////////////////////////////////////////////////
 
 
@@ -180,7 +185,7 @@ module NPU_GemmSeq #(
   assign busy         = (st_cs != ST_IDLE);
   assign run_last_row = (st_cs == ST_RUN) && (m_r == m_cnt_r - 1'b1);
   assign last_block   = (sb_r == blocks_r - 1'b1);
-  assign st_take      = (st_cs == ST_WAIT) && (pl_cs == PL_FULL);
+  assign st_take      = ((st_cs == ST_WAIT) || (run_last_row && !last_block)) && (pl_cs == PL_FULL);
   assign d_last       = (d_m_r == d_mcnt_r - 1'b1) && (d_nb_r == d_nbcnt_r - 1'b1) && (d_g_r == 2'd3);
   assign d_take       = (st_cs == ST_HAND) && (dr_cs == D_IDLE) && dr_free;
   assign d_busy       = (dr_cs == D_RUN);
@@ -222,7 +227,7 @@ module NPU_GemmSeq #(
       end
       ST_RUN: begin
         if (run_last_row && last_block) st_ns = ST_FLUSH;
-        else if (run_last_row)          st_ns = ST_WAIT;
+        else if (run_last_row && !st_take) st_ns = ST_WAIT;   // else straight on to the next block
         else                            st_ns = ST_RUN;
       end
       ST_FLUSH: begin
@@ -343,11 +348,6 @@ module NPU_GemmSeq #(
         kb_r <= {KB_W{1'b0}};
         nb_r <= {NB_W{1'b0}};
       end
-      if (st_take) begin
-        m_r      <= {M_W{1'b0}};
-        a_base_r <= abase_r;
-        c_base_r <= {C_AW{1'b0}};
-      end
       if (st_cs == ST_RUN) begin
         a_rd_en   <= 1'b1;
         a_rd_addr <= a_base_r + kb_r;
@@ -368,6 +368,11 @@ module NPU_GemmSeq #(
             kb_r <= kb_r + 1'b1;
           end
         end
+      end
+      if (st_take) begin                        // after the row step: wins on a last row
+        m_r      <= {M_W{1'b0}};
+        a_base_r <= abase_r;
+        c_base_r <= {C_AW{1'b0}};
       end
       if (st_cs == ST_FLUSH) flush_r <= flush_r + 8'd1;
       else                   flush_r <= 8'd0;
