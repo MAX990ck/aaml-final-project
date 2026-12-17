@@ -46,9 +46,6 @@
 #define NPU_STATUS 0x18      // at once: bit 3 RUN computing in the background, 2 EW in the
                              // background, 1 drain behind, 0 async load
 #define NPU_QDRAIN 0x19      // waits for every queued command; their first error, else 0
-#define NPU_TCOPY 0x1A       // LUT slot rs1 (table words 1024 s ..) to lane set rs2[4], in the
-                             // background after the loads before it (the loads after it go
-                             // on beside it); rs2[7]: thresholds only
 
 #define NPU_Q_UNIFORM 1u     // SET_QUANT: mult / shift from SET_MULT
 #define NPU_Q_ZP 2u          // SET_QUANT: zero-point terms (oa, ob, kconst)
@@ -81,9 +78,6 @@
                              // overlaps it (a table load: one reading the other
                              // lane table set), other jobs wait
 #define NPU_A_TSET(s) ((uint32_t)(s) << 4)   // LOAD_A to the table: lane table set
-#define NPU_A_LANES (1u << 6)                // LOAD_A to a LUT slot: the lane set too
-#define NPU_TC_THR (1u << 7)                 // TCOPY: table words 512..766 only
-#define NPU_TSLOTS 15                        // LUT slots 1 .. 15 (slot 0: the lane tables' words)
 #define NPU_A_BESIDE (1u << 5)  // LOAD_A to A: other words than the jobs it runs beside
                                 // (a RUN in the background reads its own; the driver
                                 // keeps them apart)
@@ -247,8 +241,7 @@ inline void CfgForget(void) {
 #endif
 extern bool g_q;
 #define NPU_QABLE_(f7) \
-  ((f7) <= NPU_SET_EWY || ((f7) >= NPU_LOAD_A && (f7) <= NPU_RUN) || (f7) == NPU_EW_RUN || \
-   (f7) == NPU_TCOPY)
+  ((f7) <= NPU_SET_EWY || ((f7) >= NPU_LOAD_A && (f7) <= NPU_RUN) || (f7) == NPU_EW_RUN)
 #define NPU_ISSUE_(f7, a, b)                                          \
   ((NPU_QUEUE && NPU_QABLE_(f7) && npu::g_q) ? cfu_raw_op(NPU_F3Q, f7, a, b) \
                                              : cfu_raw_op(NPU_F3, f7, a, b))
@@ -417,16 +410,6 @@ uint32_t EwRun(uint32_t mode, int R, int C, int xb, uint32_t xstep, int yb, uint
 
 // The 255 ARITH thresholds alone (table words 512..766; H0 / H1 kept).
 uint32_t LoadThresholds(const int32_t* thr, uint32_t flags = 0);
-// Table cache in the LUT (free while no LUT-mode EW_RUN runs; any table
-// load, LUT mode's too, writes its words): an ARITH block (as LoadTable(p,
-// 3, 1024)) or thresholds into LUT slot `slot` (1 .. NPU_TSLOTS) and the
-// lane set of `flags` at once; TableCopy puts a slot back into a lane set
-// in the background. Like the table load it stands for, it starts after
-// the loads before it, so a job on its set (an EW_RUN beside, which holds
-// no A) still comes after them; the loads after it run beside it.
-uint32_t LoadTableSlot(const void* p, int slot, uint32_t flags = 0);
-uint32_t LoadThresholdsSlot(const int32_t* thr, int slot, uint32_t flags = 0);
-uint32_t TableCopy(int slot, int set, bool thr);
 // RSUM of R x C at A word xb (full rows) through the loaded thresholds: row
 // m's (count of t <= sum) - 128 in byte 0 of A word dst + m (a row operand).
 uint32_t EwRowThrToA(int R, int C, int xb, int dst, uint32_t flags = 0);

@@ -149,11 +149,6 @@ uint32_t Map(uintptr_t v) {
 uint32_t Npu(uint32_t f7, uintptr_t rs1, uintptr_t rs2) {
   ++g_cmds;
   if (g_trace) fprintf(g_trace, "%02x %08x %08x\n", f7, Map(rs1), Map(rs2));
-  // NPU_LOADS=<file>: every load (LOAD_A / B / Q): f7, source, bytes, rs2
-  static FILE* loads = getenv("NPU_LOADS") ? fopen(getenv("NPU_LOADS"), "w") : nullptr;
-  if (loads && f7 >= 0x10 && f7 <= 0x12)
-    fprintf(loads, "%02x %llx %u %08x\n", f7, (unsigned long long)rs1,
-            f7 == 0x10 ? m_ * k_ : f7 == 0x11 ? n_ * k_ : n_ * 4u, (uint32_t)rs2);
   switch (f7) {
     case 0x00: m_ = (uint32_t)rs1; k_ = rs2 & 0xffff; n_ = (rs2 >> 16) & 0xffff; return 0;
     case 0x05: ld_ = (uint32_t)rs1; cst_ = (uint32_t)rs2; return 0;
@@ -174,9 +169,6 @@ uint32_t Npu(uint32_t f7, uintptr_t rs1, uintptr_t rs2) {
         const int set = (rs2 >> 4) & 1;
         for (uint32_t w = tb / 4; w < (tb + m_ * kp) / 4 && w < 1024; ++w)
           memcpy(&Par[set][w], &LUT[4 * w], 4);
-        if (rs2 & 64)                        // rs2[6]: a slot, the lane tables too (word bits 9:0)
-          for (uint32_t w = tb / 4; w < (tb + m_ * kp) / 4; ++w)
-            memcpy(&Par[set][w & 1023], &LUT[4 * w], 4);
         return 0;
       }
       const uint32_t base = (rs2 >> 16) & 0x1fff, kb = (k_ + 15) / 16;
@@ -186,12 +178,6 @@ uint32_t Npu(uint32_t f7, uintptr_t rs1, uintptr_t rs2) {
       return 0;
     }
     case 0x16: return EwRun(rs1, (uint32_t)rs2);
-    case 0x1a: {                             // TCOPY: LUT slot rs1[3:0] (words 1024 s ..) to set rs2[4]
-      const uint32_t s = (uint32_t)rs1 & 15, set = ((uint32_t)rs2 >> 4) & 1;
-      const uint32_t w0 = (rs2 & 128) ? 512 : 0, w1 = (rs2 & 128) ? 766 : 767;
-      for (uint32_t w = w0; w <= w1; ++w) memcpy(&Par[set][w], &LUT[4 * (1024 * s + w)], 4);
-      return 0;
-    }
     case 0x01:
       out_zp_ = (int8_t)(rs1 & 0xff); act_min_ = (int8_t)((rs1 >> 8) & 0xff);
       act_max_ = (int8_t)((rs1 >> 16) & 0xff);
@@ -321,7 +307,6 @@ static bool Queueable(uint32_t f7, CfuWord rs2) {
   if (f7 <= 0x08) return true;
   if (f7 >= 0x10 && f7 <= 0x13) return (rs2 & 1u) == 0;
   if (f7 == 0x16) return (rs2 & 1u) == 0 || (rs2 & 8u) != 0;
-  if (f7 == 0x1a) return true;
   return false;
 }
 
