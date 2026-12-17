@@ -12,15 +12,20 @@
 // Lab 5).
 //
 //   NPU
+//   +-- NPU_CmdQueue            u_cq      command queue (funct3 3), the command in c_*
+//   +-- NPU_Scoreboard          u_sb      background work slots, S_PREP hold
 //   +-- NPU_GemmCore            u_core    A / B / C / Q / CT / R buffers,
-//   |   |                                 16 x 16 WS array (pack2), 4 PPU
+//   |   |                                 ROWS x 16 WS array (pack2), 4 PPU
 //   |   +-- NPU_GemmSeq, NPU_PEArray (NPU_PE), NPU_PPU
 //   +-- NPU_TileReader          u_rd      2-D read DMA -> 4-byte groups
 //   +-- NPU_TileLoader          u_ld      groups -> buffers, zero-point sums
-//   +-- NPU_OutWriter           u_ow      result rows -> NPU_VectorWriter
-//   +-- NPU_VectorWriter        u_vw      write bursts, any alignment
+//   +-- NPU_OutWriter           u_ow      GemmCore result rows
+//   +-- NPU_OutWriter           u_ow2     EwCore result rows
+//   +-- NPU_WriteArb            u_wa      the two writers' rows -> NPU_VectorWriter
+//   |   +-- NPU_VectorWriter    u_vw      write bursts, any alignment
 //   +-- NPU_EwCore              u_ew      elementwise table lookup (EW_RUN)
 //   +-- NPU_CohMaint            u_coh     D-cache range clean / flush
+//   +-- NPU_Perf                u_pc      PERF counters
 //   +-- AXI4_Master_Interface   u_axi     the only AXI master
 //
 // Commands (funct3 = 1; funct7 in hex). Shape: M x K times K x N.
@@ -394,85 +399,41 @@ module NPU (
     // dropped; SYNC returns it (it stays), QDRAIN (19, direct) returns it and
     // clears it.
     localparam integer  QB = 3;                 // depth 2^QB
-    localparam integer  QD = 1 << QB;
     localparam [2:0]    F3_QUE   = 3'd3;
     localparam [6:0]    C_QDRAIN = 7'h19;
 
     wire [6:0]  cpu_f7    = funct7_i[6:0];
-    wire        cpu_qable = (funct3_i[2:0] == F3_QUE) &&
-                            ((cpu_f7 <= 7'h08) ||
-                             ((cpu_f7 == 7'h10 || cpu_f7 == 7'h11 || cpu_f7 == 7'h12 ||
-                               cpu_f7 == 7'h13) && !rs2_i[0]) ||
-                             (cpu_f7 == 7'h16 && (!rs2_i[0] || rs2_i[3])));
-
-    reg  [70:0] q_mem [0:QD-1];                 // {funct7, rs1, rs2}
-    reg  [QB-1:0] q_wp_r, q_rp_r;
-    reg  [QB:0]   q_n_r;
-    wire        q_empty = (q_n_r == 0);
-    wire        q_full  = (q_n_r == QD);
-    wire [70:0] q_head  = q_mem[q_rp_r];
-
-    reg         cpu_pend_r;                     // the CPU's command waits
-    reg         c_busy_r, c_q_r, c_start_r;     // c_* holds a command (from the queue)
-    reg  [6:0]  c_f7_r;
-    reg  [2:0]  c_f3_r;
-    reg  [31:0] c_rs1_r, c_rs2_r;
+    wire        q_push;
+    wire        c_busy_r, c_q_r, c_start_r;     // c_* holds a command (from the queue)
+    wire [6:0]  c_f7_r;
+    wire [2:0]  c_f3_r;
+    wire [31:0] c_rs1_r, c_rs2_r;
+    wire [QB:0] q_n_r;
     reg  [1:0]  q_err_r;                        // first error of a queued command: 1 NPU_ERR, 2 NPU_BUS
     wire        command_done;                   // the FSM's completion (below)
 
-    wire        cpu_req  = NPU_start || cpu_pend_r;
-    wire        q_push   = cpu_req && cpu_qable && !q_full;
-    wire        c_ld_q   = !c_busy_r && !q_empty;
-    wire        q_drop   = c_ld_q && (q_err_r != 2'd0);
-    wire        c_ld_cpu = !c_busy_r && q_empty && cpu_req && !cpu_qable;
-
-    always @(posedge clk) begin
-        if (q_push) q_mem[q_wp_r] <= {cpu_f7, rs1_i, rs2_i};
-    end
-
-    always @(posedge clk or negedge rst_n) begin
-        if (!rst_n) begin
-            q_wp_r     <= 0;
-            q_rp_r     <= 0;
-            q_n_r      <= 0;
-            cpu_pend_r <= 1'b0;
-            c_busy_r   <= 1'b0;
-            c_q_r      <= 1'b0;
-            c_start_r  <= 1'b0;
-            c_f7_r     <= 7'd0;
-            c_f3_r     <= 3'd0;
-            c_rs1_r    <= 32'd0;
-            c_rs2_r    <= 32'd0;
-        end
-        else begin
-            c_start_r  <= 1'b0;
-            cpu_pend_r <= cpu_req && !q_push && !c_ld_cpu;
-            if (q_push) q_wp_r <= q_wp_r + 1'b1;
-            if (c_ld_q) q_rp_r <= q_rp_r + 1'b1;
-            q_n_r <= q_n_r + {{QB{1'b0}}, q_push} - {{QB{1'b0}}, c_ld_q};
-            if (c_ld_q && !q_drop) begin
-                c_f7_r    <= q_head[70:64];
-                c_rs1_r   <= q_head[63:32];
-                c_rs2_r   <= q_head[31:0];
-                c_f3_r    <= 3'd1;
-                c_q_r     <= 1'b1;
-                c_busy_r  <= 1'b1;
-                c_start_r <= 1'b1;
-            end
-            else if (c_ld_cpu) begin
-                c_f7_r    <= cpu_f7;
-                c_rs1_r   <= rs1_i;
-                c_rs2_r   <= rs2_i;
-                c_f3_r    <= (funct3_i[2:0] == F3_QUE) ? 3'd1 : funct3_i[2:0];
-                c_q_r     <= 1'b0;
-                c_busy_r  <= 1'b1;
-                c_start_r <= 1'b1;
-            end
-            else if (command_done) begin
-                c_busy_r  <= 1'b0;
-            end
-        end
-    end
+    NPU_CmdQueue #(
+        .QB             (QB)
+    ) u_cq (
+        .clk            (clk),
+        .rst_n          (rst_n),
+        .NPU_start      (NPU_start),
+        .funct3_i       (funct3_i[2:0]),
+        .cpu_f7         (cpu_f7),
+        .rs1_i          (rs1_i),
+        .rs2_i          (rs2_i),
+        .q_push         (q_push),
+        .command_done   (command_done),
+        .q_err          (q_err_r != 2'd0),
+        .c_busy_r       (c_busy_r),
+        .c_q_r          (c_q_r),
+        .c_start_r      (c_start_r),
+        .c_f7_r         (c_f7_r),
+        .c_f3_r         (c_f3_r),
+        .c_rs1_r        (c_rs1_r),
+        .c_rs2_r        (c_rs2_r),
+        .q_n_r          (q_n_r)
+    );
 
     // the FSM's view of the command
     wire [31:0] c_rs1    = c_rs1_r;
@@ -899,10 +860,7 @@ module NPU (
 
 
     // writer <-> vector writer
-    wire         wcmd_valid, wcmd_ready, wsrc_valid, wsrc_ready;
-    wire [31:0]  wcmd_addr, wcmd_count, wsrc_data;
-    wire [3:0]   wsrc_keep;
-    wire         vw_done, vw_illegal;
+    wire         vw_illegal;
     // the two row writers on the one vector writer
     wire         o1_wcmd_valid, o1_wcmd_ready, o1_wsrc_valid, o1_wsrc_ready;
     wire [31:0]  o1_wcmd_addr, o1_wcmd_count, o1_wsrc_data;
@@ -1250,85 +1208,32 @@ module NPU (
         .wr_rsp_error       (wr_rsp_error)
     );
 
-    // ---- row arbiter: one row (vector writer command) at a time, from the
-    // writer that asked (alternating when both ask); a row is its owner's
-    // from the command to the writer's done
-    reg          vw_act_r, vw_own_r, vw_last_r;
-    wire         vw_pick = (o1_wcmd_valid && o2_wcmd_valid) ? !vw_last_r : o2_wcmd_valid;
-    wire         vw_sel  = vw_act_r ? vw_own_r : vw_pick;
-    assign wcmd_valid    = !vw_act_r && (vw_sel ? o2_wcmd_valid : o1_wcmd_valid);
-    assign wcmd_addr     = vw_sel ? o2_wcmd_addr  : o1_wcmd_addr;
-    assign wcmd_count    = vw_sel ? o2_wcmd_count : o1_wcmd_count;
-    assign o1_wcmd_ready = !vw_act_r && !vw_sel && wcmd_ready;
-    assign o2_wcmd_ready = !vw_act_r &&  vw_sel && wcmd_ready;
-    assign wsrc_valid    = vw_act_r && (vw_own_r ? o2_wsrc_valid : o1_wsrc_valid);
-    assign wsrc_data     = vw_own_r ? o2_wsrc_data : o1_wsrc_data;
-    assign wsrc_keep     = vw_own_r ? o2_wsrc_keep : o1_wsrc_keep;
-    assign o1_wsrc_ready = vw_act_r && !vw_own_r && wsrc_ready;
-    assign o2_wsrc_ready = vw_act_r &&  vw_own_r && wsrc_ready;
-    assign o1_wdone      = vw_done && !vw_own_r;
-    assign o2_wdone      = vw_done &&  vw_own_r;
-
-    // ---- write responses come in burst order: the owner of each burst goes
-    // into a FIFO at its command and comes out with its response
-    reg          wo_q [0:7];
-    reg  [3:0]   wo_wp_r, wo_rp_r;
-    reg  [3:0]   wo_n1_r, wo_n2_r;                 // bursts not yet answered, per writer
-    wire         wo_push = wr_cmd_valid && wr_cmd_ready;
-    wire         wo_own  = wo_q[wo_rp_r[2:0]];
-    assign o1_rsp_valid  = wr_rsp_valid && !wo_own;
-    assign o2_rsp_valid  = wr_rsp_valid &&  wo_own;
-    assign o1_idle       = (wo_n1_r == 4'd0);
-    assign o2_idle       = (wo_n2_r == 4'd0);
-
-    always @(posedge clk) begin
-        if (wo_push) wo_q[wo_wp_r[2:0]] <= vw_own_r;
-    end
-
-    always @(posedge clk or negedge rst_n) begin
-        if (!rst_n) begin
-            vw_act_r  <= 1'b0;
-            vw_own_r  <= 1'b0;
-            vw_last_r <= 1'b0;
-            wo_wp_r   <= 4'd0;
-            wo_rp_r   <= 4'd0;
-            wo_n1_r   <= 4'd0;
-            wo_n2_r   <= 4'd0;
-        end
-        else begin
-            if (wcmd_valid && wcmd_ready) begin
-                vw_act_r  <= 1'b1;
-                vw_own_r  <= vw_sel;
-                vw_last_r <= vw_sel;
-            end
-            else if (vw_done) begin
-                vw_act_r  <= 1'b0;
-            end
-            if (wo_push)      wo_wp_r <= wo_wp_r + 1'b1;
-            if (wr_rsp_valid) wo_rp_r <= wo_rp_r + 1'b1;
-            wo_n1_r <= wo_n1_r + {3'd0, wo_push && !vw_own_r} - {3'd0, o1_rsp_valid};
-            wo_n2_r <= wo_n2_r + {3'd0, wo_push &&  vw_own_r} - {3'd0, o2_rsp_valid};
-        end
-    end
-
-    NPU_VectorWriter u_vw (
-        // Global
+    NPU_WriteArb u_wa (
         .clk                (clk),
         .rst_n              (rst_n),
-
-        // Command
-        .cmd_valid          (wcmd_valid),
-        .cmd_ready          (wcmd_ready),
-        .cmd_dst_byte_addr  (wcmd_addr),
-        .cmd_byte_count     (wcmd_count),
-
-        // Source stream
-        .src_valid          (wsrc_valid),
-        .src_ready          (wsrc_ready),
-        .src_data           (wsrc_data),
-        .src_keep           (wsrc_keep),
-
-        // Write bursts
+        .o1_wcmd_valid      (o1_wcmd_valid),
+        .o1_wcmd_ready      (o1_wcmd_ready),
+        .o1_wcmd_addr       (o1_wcmd_addr),
+        .o1_wcmd_count      (o1_wcmd_count),
+        .o1_wsrc_valid      (o1_wsrc_valid),
+        .o1_wsrc_ready      (o1_wsrc_ready),
+        .o1_wsrc_data       (o1_wsrc_data),
+        .o1_wsrc_keep       (o1_wsrc_keep),
+        .o1_wdone           (o1_wdone),
+        .o1_idle            (o1_idle),
+        .o1_rsp_valid       (o1_rsp_valid),
+        .o2_wcmd_valid      (o2_wcmd_valid),
+        .o2_wcmd_ready      (o2_wcmd_ready),
+        .o2_wcmd_addr       (o2_wcmd_addr),
+        .o2_wcmd_count      (o2_wcmd_count),
+        .o2_wsrc_valid      (o2_wsrc_valid),
+        .o2_wsrc_ready      (o2_wsrc_ready),
+        .o2_wsrc_data       (o2_wsrc_data),
+        .o2_wsrc_keep       (o2_wsrc_keep),
+        .o2_wdone           (o2_wdone),
+        .o2_idle            (o2_idle),
+        .o2_rsp_valid       (o2_rsp_valid),
+        .vw_illegal         (vw_illegal),
         .wr_cmd_valid       (wr_cmd_valid),
         .wr_cmd_ready       (wr_cmd_ready),
         .wr_cmd_byte_addr   (wr_cmd_byte_addr),
@@ -1338,10 +1243,7 @@ module NPU (
         .wr_data            (wr_data),
         .wr_strb            (wr_strb),
         .wr_last            (wr_last),
-
-        // Completion (data out; the responses go to NPU_OutWriter)
-        .done               (vw_done),
-        .done_illegal       (vw_illegal)
+        .wr_rsp_valid       (wr_rsp_valid)
     );
 
     AXI4_Master_Interface u_axi (
@@ -1985,19 +1887,15 @@ module NPU (
     assign pc_inc[14] = M_AXI_WVALID && M_AXI_WREADY;
     assign pc_inc[15] = M_AXI_ARVALID && M_AXI_ARREADY;
 
-    wire        pc_clear = cmd_perf && c_rs2[0];
-    reg  [31:0] pc_r [0:15];
-
-    genvar gi;
-    generate
-        for (gi = 0; gi < 16; gi = gi + 1) begin : g_pc
-            always @(posedge clk or negedge rst_n) begin
-                if (!rst_n)          pc_r[gi] <= 32'd0;
-                else if (pc_clear)   pc_r[gi] <= 32'd0;
-                else if (pc_inc[gi]) pc_r[gi] <= pc_r[gi] + 32'd1;
-            end
-        end
-    endgenerate
+    wire [31:0] pc_value;
+    NPU_Perf u_pc (
+        .clk        (clk),
+        .rst_n      (rst_n),
+        .inc        (pc_inc),
+        .clear      (cmd_perf && c_rs2[0]),
+        .sel        (c_rs1[3:0]),
+        .value      (pc_value)
+    );
 
     // ==================================================================
     // Completion and the CPU response
@@ -2024,7 +1922,7 @@ module NPU (
         else if (cmd_quant)
             result = c_rs2[0] ? 32'd0 : NPU_ERR;
         else if (cmd_perf)
-            result = pc_r[c_rs1[3:0]];
+            result = pc_value;
         else if (cmd_status)                    // background work, at once
             result = {28'd0, rbg_r, ewbg_r, bg_r, async_busy_r};
         else

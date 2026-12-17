@@ -5,7 +5,9 @@
 ## 1. 模組
 
 ```text
-NPU.v                         指令 decode、top FSM（IDLE/PREP/SPAN/COH/EXEC/WAIT）、CPU 回應
+NPU.v                         指令 decode、設定暫存器、top FSM（IDLE/PREP/SPAN/COH/EXEC/WAIT）、job 設定、CPU 回應
+├── NPU_CmdQueue.v            指令 queue（funct3 = 3，8 筆）與目前執行的指令（c_*）
+├── NPU_Scoreboard.v          背景工作 4 個槽位（async load、drain behind、背景 EW、背景 RUN）的資源表，一條衝突規則
 ├── NPU_GemmCore.v            A / B / C / Q / CT / R buffer、A gearbox（ROWS ≠ 16）、skew / deskew、C 累加、4 條 PPU、輸出 FIFO
 │   ├── NPU_GemmSeq.v         排程：preload FSM（權重進 shadow）、stream FSM、drain issue
 │   ├── NPU_PEArray.v         ROWS (k，目前 20) × 16 (n) WS 陣列，頂端打包 w1·2^16 + w0
@@ -13,11 +15,13 @@ NPU.v                         指令 decode、top FSM（IDLE/PREP/SPAN/COH/EXEC/
 │   └── NPU_PPU.v             requant：和 TFLM MultiplyByQuantizedMultiplier（double rounding）逐 bit 相同
 ├── NPU_TileReader.v          2-D 讀取 DMA：任意對齊、dense / strided rows、補零到 16 的倍數、2 個 burst 在途
 ├── NPU_TileLoader.v          4-byte group → buffer 位址（A、B n-major、B k-major、Q）；row / column sum
-├── NPU_OutWriter.v           結果逐列寫回（丟掉 padding 欄；列與列之間不等 write response）
+├── NPU_OutWriter.v           結果逐列寫回（丟掉 padding 欄；列與列之間不等 write response）；u_ow（GEMM）、u_ow2（EW）
+├── NPU_WriteArb.v            兩個 OutWriter 輪流用一個 VectorWriter（一次一列），write response 依 burst 順序分回
 │   └── NPU_VectorWriter.v    任意對齊、WSTRB、burst 分段
 ├── NPU_EwCore.v              elementwise / row 引擎：COPY、RSUM、softmax STAT / OUT、ARITH（ADD / MUL / SQD）→ 輸出 FIFO
 │   └── NPU_SmRecip.v         softmax 每列倒數：GetReciprocal（gemmlowp 牛頓法）同一套 int32 步驟，31 cycles
 ├── NPU_CohMaint.v            一段位址 → D-cache clean / flush（16 條 line 以上改用 set walk）
+├── NPU_Perf.v                16 個 PERF 計數器
 └── AXI4_Master_Interface.v   唯一的 AXI master（讀、寫各最多 2 個 burst 在途，讀寫互不等待）
 sources_1/imports/dcache_coh_port.v   CPU 端：CPU 等 NPU 指令時借用 dcache 做 line clean / flush，或範圍 set walk
 sources_1/imports/dcache_pro.v        set walk（原本 fence.i 的 CL_SCAN）加上範圍比對與 invalidate
