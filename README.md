@@ -173,7 +173,7 @@ LayerNorm 在 NPU 上以 EW 步驟串成管線：residual ADD → MEAN → SQD �
 - 強制走補做 Broadcast 的路徑，輸出也相同。
 
 **效果**
-在 RTL 重放上，受影響的 LayerNorm 從約 101.5k 降到 90.3k cycles，再加上省掉的 Broadcast（約 22k cycles）。估計 5 筆總共省約 13 ms。上板數據待補。
+在 RTL 重放上，受影響的 LayerNorm 從約 101.5k 降到 90.3k cycles，再加上省掉的 Broadcast（約 22k cycles）。估計 5 筆總共省約 13 ms。這個優化和下一節的「LayerNorm 的輸出留在 A buffer」一起上板量測，結果寫在下一節。上板 5 筆公開測資全部 PASS。
 
 **修改的檔案**
 `Platform/sw/project/attn_fuse.cc/.h`、`Platform/sw/project/layer_norm_npu.cc`
@@ -200,7 +200,7 @@ LayerNorm 的輸出 y 寫回 DDR 後，下一個 FC（Q/K/V 或 FFN Up）又用 
   - 拿掉清 R bank 那一步，就會有 39,089 byte 不同，確認這個測試抓得到錯誤。
 
 **效果**
-在 RTL 重放上，LN2 + FFN Up 從 645.2k 降到 619.2k cycles，LN3 + 下一層的 FC 從 411.6k 降到 385.2k cycles。背景 COPY 完全被 GEMM 蓋住，拿掉 COPY 的時間也幾乎一樣。估計 5 筆總共省約 20–30 ms。上板數據待補。
+在 RTL 重放上，LN2 + FFN Up 從 645.2k 降到 619.2k cycles，LN3 + 下一層的 FC 從 411.6k 降到 385.2k cycles。背景 COPY 完全被 GEMM 蓋住，拿掉 COPY 的時間也幾乎一樣。上板時和上一節的「常數 attention 層省掉 Broadcast」一起量測：5 筆總時間從 1076 ms 降到 1052 ms（69.97 M → 68.38 M cycles，每筆約 13.68 M cycles），5 筆公開測資全部 PASS。省下 1.59 M cycles，比兩者重放估計的總和（約 33–43 ms）少。
 
 **修改的檔案**
 `Platform/sw/project/layer_norm_npu.cc`、`Platform/sw/project/npu_final.cc/.h`、`Platform/sw/project/fc_npu.cc`
