@@ -320,7 +320,12 @@ module tb_npu;
     if (res !== ERR) begin errors = errors + 1; $display("ERROR: LOAD_Q of records accepted"); end
     cmd_ok(7'h01, 32'h007f_8000, 32'd1, t_set);
     cmd_ok(7'h13, BASE + C_AT, 32'd6, t_run);
-    $display("per-channel refused: 3 checks, %0d errors so far", errors);
+    // queued: the error comes back at QDRAIN
+    cmd(3'd3, 7'h01, 32'h007f_8000, 32'd0, res, t_set);
+    cmd(3'd1, 7'h19, 32'd0, 32'd0, res, t_set);
+    if (res !== ERR) begin errors = errors + 1; $display("ERROR: queued per-channel SET_QUANT: QDRAIN %h", res); end
+    cmd_ok(7'h01, 32'h007f_8000, 32'd1, t_set);
+    $display("per-channel refused: 4 checks, %0d errors so far", errors);
 
     $display("tb_npu: %0d cases, coherence lines %0d, model errors %0d, errors %0d -> %s",
              ncases, coh_lines, u_mem.errors, errors,

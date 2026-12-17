@@ -2024,7 +2024,8 @@ module NPU (
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n)
             q_err_r <= 2'd0;
-        else if (c_q_r && q_err_r == 2'd0 && finish_bad)
+        else if (c_q_r && q_err_r == 2'd0 &&
+                 (finish_bad || (finish_quick && cmd_quant && !c_rs2[0])))   // or a per-channel SET_QUANT
             q_err_r <= 2'd1;
         else if (c_q_r && q_err_r == 2'd0 && finish_job && job_bus)
             q_err_r <= 2'd2;
