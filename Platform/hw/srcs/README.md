@@ -1,6 +1,6 @@
 # NPU RTL 閱讀指南：Final Project（BERT-Medium INT8 GEMM NPU）
 
-這份文件對照本目錄目前的 RTL。NPU 負責 BERT 的 FULLY_CONNECTED 與 BATCH_MATMUL：16×16 weight-stationary systolic array（pack2，一顆 DSP48E1 算兩個 PE），硬體 requant（PPU），2-D DMA，以及硬體 zero-point 項。另外有 elementwise / row 引擎（ADD / SUB / MUL / SQUARED_DIFFERENCE 用 ARITH 形式：兩個 256 項的表加一組遞增門檻，driver 在 Prepare 推出並驗證；另有 COPY、row sum、softmax）。
+這份文件對照本目錄目前的 RTL。NPU 負責 BERT 的 FULLY_CONNECTED 與 BATCH_MATMUL：20 (k) × 16 (n) weight-stationary systolic array（K20：每個 block 20 個 k，A / B 仍以 16 byte 為單位存放，K 補到 16 後超出的列權重為 0；pack2，一顆 DSP48E1 算兩個 PE），硬體 requant（PPU），2-D DMA，以及硬體 zero-point 項。另外有 elementwise / row 引擎（ADD / SUB / MUL / SQUARED_DIFFERENCE 用 ARITH 形式：兩個 256 項的表加一組遞增門檻，driver 在 Prepare 推出並驗證；另有 COPY、row sum、softmax）。
 
 ## 1. 模組
 
@@ -8,7 +8,7 @@
 NPU.v                         指令 decode、top FSM（IDLE/PREP/SPAN/COH/EXEC/WAIT）、CPU 回應
 ├── NPU_GemmCore.v            A / B / C / Q / CT / R buffer、A gearbox（ROWS ≠ 16）、skew / deskew、C 累加、4 條 PPU、輸出 FIFO
 │   ├── NPU_GemmSeq.v         排程：preload FSM（權重進 shadow）、stream FSM、drain issue
-│   ├── NPU_PEArray.v         16 (k) × 16 (n) WS 陣列，頂端打包 w1·2^16 + w0
+│   ├── NPU_PEArray.v         ROWS (k，目前 20) × 16 (n) WS 陣列，頂端打包 w1·2^16 + w0
 │   │   └── NPU_PE.v          兩個 PE 共用一顆 DSP48E1（pack2），psum 加法在 fabric
 │   └── NPU_PPU.v             requant：和 TFLM MultiplyByQuantizedMultiplier（double rounding）逐 bit 相同
 ├── NPU_TileReader.v          2-D 讀取 DMA：任意對齊、dense / strided rows、補零到 16 的倍數、2 個 burst 在途

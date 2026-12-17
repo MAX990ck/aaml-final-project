@@ -321,7 +321,7 @@ module NPU (
     // Array shape: ROWS k per block x 2 * PAIRS columns. A / B / C keep
     // 16-byte words and 16-column N blocks whatever ROWS is (the sequencer
     // walks k0 = 0, ROWS, .. over K padded to 16); PAIRS stays 8.
-    localparam integer ROWS  = 16;
+    localparam integer ROWS  = 20;                // K20: 20 (k) x 16 (n) array
     localparam integer PAIRS = 8;
 
     localparam [6:0] C_SET_SHAPE  = 7'h00,
