@@ -6,7 +6,7 @@
 
 ```text
 NPU.v                         指令 decode、top FSM（IDLE/PREP/SPAN/COH/EXEC/WAIT）、CPU 回應
-├── NPU_GemmCore.v            A / B / C / Q / CT / R buffer、skew / deskew、C 累加、4 條 PPU、輸出 FIFO
+├── NPU_GemmCore.v            A / B / C / Q / CT / R buffer、A gearbox（ROWS ≠ 16）、skew / deskew、C 累加、4 條 PPU、輸出 FIFO
 │   ├── NPU_GemmSeq.v         排程：preload FSM（權重進 shadow）、stream FSM、drain issue
 │   ├── NPU_PEArray.v         16 (k) × 16 (n) WS 陣列，頂端打包 w1·2^16 + w0
 │   │   └── NPU_PE.v          兩個 PE 共用一顆 DSP48E1（pack2），psum 加法在 fabric

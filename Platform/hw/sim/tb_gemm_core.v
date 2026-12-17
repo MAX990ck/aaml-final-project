@@ -10,7 +10,7 @@
 //     srcs/NPU_GemmCore.v srcs/NPU_GemmSeq.v srcs/NPU_PEArray.v srcs/NPU_PE.v srcs/NPU_PPU.v
 //   vvp -n /tmp/tb_gemm_core +vec=sim/vectors/gemm_vectors.txt
 //////////////////////////////////////////////////////////////////////////////////
-module tb_gemm_core;
+module tb_gemm_core #(parameter ROWS = 16);
   reg clk = 0, rst_n = 0;
   always #5 clk = ~clk;
 
@@ -35,7 +35,7 @@ module tb_gemm_core;
   reg               out_ready = 0;
   wire [31:0]       out_data;
 
-  NPU_GemmCore dut (
+  NPU_GemmCore #(.ROWS(ROWS)) dut (
     .clk         (clk),
     .rst_n       (rst_n),
     .start       (start),

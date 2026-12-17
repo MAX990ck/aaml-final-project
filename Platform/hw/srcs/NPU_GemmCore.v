@@ -5,7 +5,9 @@
 // loaders (or a testbench) fill the buffers, start runs one tile set, and
 // the requantized int8 result streams out four bytes per cycle.
 //
-//   a_we -> A buf (4 banks x 32b)  --128b/row-->  skew (row k: k cycles)
+//   a_we -> A buf (4 banks x 32b)  --ROWS bytes/row-->  skew (row k: k cycles)
+//          (ROWS != 16: each bank split by word parity, and a gearbox takes
+//          the row's ROWS bytes from words W and W + 1)
 //   b_we -> B buf (4 banks x 128b) --128b/wrow-->  w_in / w_shift
 //                                   NPU_PEArray 16 x 16 (WS, pack2)
 //                                          | psum, column pair c late by c
@@ -45,6 +47,10 @@
 //   out_data: C[m][16nb + 4g + i] in byte i, in order m, nb, g.
 // K and N are padded to 16 by the loader (zeros in A / B, any params).
 //
+// A row of block k0 (k0 = 0, ROWS, ..) is bytes k0 .. k0 + ROWS - 1 of
+// row m: word m * KB + k0 / 16 from lane a_phase = k0 % 16 / 4 on; bytes
+// past K padded to 16 meet zero weights (b_zero), whatever A holds there.
+//
 // Timing: an A row read in cycle t is sampled by the array at edge t + 2;
 // its aligned sums are in cycle t + ALIGN, ALIGN = ROWS + PAIRS + 3. The C
 // word is read in cycle t + ALIGN - 1 and written at the end of t + ALIGN.
@@ -73,6 +79,8 @@
 //                      halves, four CT slots, drain params copied at the
 //                      hand-over
 //          2026-12-18  Q holds biases only (32-bit): mult / shift per job
+//          2026-12-18  ROWS other than 16: A gearbox (parity-split banks),
+//                      zero weights past K padded to 16
 //////////////////////////////////////////////////////////////////////////////////
 
 
@@ -325,36 +333,96 @@ module NPU_GemmCore #(
   // no compute job runs); A writes (loader, EW output) or, while a compute
   // job streams, the EW core's reads in cycles without a write (one address
   // per port, so each bank stays a true dual-port BRAM)
-  reg [127:0]          a_rdata;                   // port B data
   reg [127:0]          ew_qa;                     // port A data (EW)
   reg                  ew_from_a_r;               // the EW read of last cycle went to port A
   reg                  a_first_d;
+  wire [127:0]         a_rdata;                   // port B: the word read last cycle (EW)
+  wire [ROWS*8-1:0]    a_row;                     // port B: the array row read last cycle
   wire                 ew_gnt_b = ew_rd_en && !job_r;
   wire                 ew_gnt_a = ew_rd_en && job_r && !a_we && !a_we2 && !l_we;
   wire [A_AW-1:0]      a_rd_mux = ew_gnt_b ? ew_rd_addr : a_rd_addr;
+  wire                 a_rd_any = a_rd_en || ew_gnt_b;
   assign ew_rd_gnt = ew_gnt_a || ew_gnt_b;
 
   always @(posedge clk) ew_from_a_r <= ew_gnt_a;
 
   genvar ab;
   generate
-    for (ab = 0; ab < 4; ab = ab + 1) begin : g_abank
-      reg  [31:0]     mem [0:(1<<A_AW)-1];
-      // bank ab: a_we at bank ab, a_we2 at the odd bank after an even
-      // a_waddr, or l_we (never the same bank)
-      wire            we1   = a_we && (a_waddr[1:0] == ab);
-      wire            we2   = (ab % 2 == 1) && a_we2 && (a_waddr[1:0] == ab - 1);
-      wire            wel   = l_we && (l_waddr[1:0] == ab);
-      wire            wa    = we1 || we2 || wel;
-      wire [31:0]     wd    = we1 ? a_wdata : we2 ? a_wdata2 : l_wdata;
-      wire [A_AW-1:0] wrow  = (we1 || we2) ? a_waddr[A_AW+1:2] : l_waddr[A_AW+1:2];
-      wire [A_AW-1:0] addra = wa ? wrow : ew_rd_addr;
-      always @(posedge clk) begin                 // port A
-        if (wa)            mem[addra] <= wd;
-        else if (ew_gnt_a) ew_qa[32*ab +: 32] <= mem[addra];
+    if (ROWS == 16) begin : g_a16
+      // one word per row: lane ab of the row is bank ab of word a_rd_addr
+      reg [127:0] q_b;
+      assign a_rdata = q_b;
+      assign a_row   = q_b;
+      for (ab = 0; ab < 4; ab = ab + 1) begin : g_abank
+        reg  [31:0]     mem [0:(1<<A_AW)-1];
+        // bank ab: a_we at bank ab, a_we2 at the odd bank after an even
+        // a_waddr, or l_we (never the same bank)
+        wire            we1   = a_we && (a_waddr[1:0] == ab);
+        wire            we2   = (ab % 2 == 1) && a_we2 && (a_waddr[1:0] == ab - 1);
+        wire            wel   = l_we && (l_waddr[1:0] == ab);
+        wire            wa    = we1 || we2 || wel;
+        wire [31:0]     wd    = we1 ? a_wdata : we2 ? a_wdata2 : l_wdata;
+        wire [A_AW-1:0] wrow  = (we1 || we2) ? a_waddr[A_AW+1:2] : l_waddr[A_AW+1:2];
+        wire [A_AW-1:0] addra = wa ? wrow : ew_rd_addr;
+        always @(posedge clk) begin               // port A
+          if (wa)            mem[addra] <= wd;
+          else if (ew_gnt_a) ew_qa[32*ab +: 32] <= mem[addra];
+        end
+        always @(posedge clk) begin               // port B
+          if (a_rd_any) q_b[32*ab +: 32] <= mem[a_rd_mux];
+        end
       end
-      always @(posedge clk) begin                 // port B
-        if (a_rd_en || ew_gnt_b) a_rdata[32*ab +: 32] <= mem[a_rd_mux];
+    end
+    else begin : g_agear
+      // A row of ROWS (20) bytes: it starts at lane a_phase of word W =
+      // a_rd_addr and may run into word W + 1. Each lane is split by word
+      // parity (word w at address w / 2 of half w % 2), so port B reads
+      // words W and W + 1 of every lane in one cycle; the gearbox takes
+      // lanes a_phase .. a_phase + ROWS / 4 - 1 of the 8 (bytes past the
+      // row's KPAD meet zero weights: b_zero)
+      wire [A_AW-2:0] rd_hi  = a_rd_mux[A_AW-1:1];
+      wire [A_AW-2:0] rd_ev  = rd_hi + a_rd_mux[0];     // even half: W or W + 1
+      reg  [255:0]    q_b;                              // {lane, half}: q_b[64 * lane + 32 * half]
+      reg  [255:0]    q_a;
+      reg             w0_b, w0_a;                       // W odd
+      reg  [1:0]      ph_b;
+      for (ab = 0; ab < 8; ab = ab + 1) begin : g_abank
+        localparam integer LN = ab / 2;                 // lane
+        localparam integer HF = ab % 2;                 // word parity
+        reg  [31:0]     mem [0:(1<<(A_AW-1))-1];
+        wire            we1   = a_we && (a_waddr[1:0] == LN) && (a_waddr[2] == HF);
+        wire            we2   = (LN % 2 == 1) && a_we2 && (a_waddr[1:0] == LN - 1) && (a_waddr[2] == HF);
+        wire            wel   = l_we && (l_waddr[1:0] == LN) && (l_waddr[2] == HF);
+        wire            wa    = we1 || we2 || wel;
+        wire [31:0]     wd    = we1 ? a_wdata : we2 ? a_wdata2 : l_wdata;
+        wire [A_AW-2:0] wrow  = (we1 || we2) ? a_waddr[A_AW+1:3] : l_waddr[A_AW+1:3];
+        wire [A_AW-2:0] addra = wa ? wrow : ew_rd_addr[A_AW-1:1];
+        wire [A_AW-2:0] addrb = (HF == 0) ? rd_ev : rd_hi;
+        always @(posedge clk) begin               // port A
+          if (wa)            mem[addra] <= wd;
+          else if (ew_gnt_a) q_a[32*ab +: 32] <= mem[addra];
+        end
+        always @(posedge clk) begin               // port B
+          if (a_rd_any) q_b[32*ab +: 32] <= mem[addrb];
+        end
+      end
+      always @(posedge clk) begin
+        if (ew_gnt_a) w0_a <= ew_rd_addr[0];
+        if (a_rd_any) begin
+          w0_b <= a_rd_mux[0];
+          ph_b <= ew_gnt_b ? 2'd0 : a_phase;
+        end
+      end
+      genvar gl;
+      for (gl = 0; gl < 4; gl = gl + 1) begin : g_ew
+        always @(*) ew_qa[32*gl +: 32] = q_a[64*gl + 32*w0_a +: 32];
+        assign a_rdata[32*gl +: 32] = q_b[64*gl + 32*w0_b +: 32];
+      end
+      // row lane i: lane (ph + i) % 4 of word W + (ph + i) / 4
+      for (gl = 0; gl < ROWS / 4; gl = gl + 1) begin : g_row
+        wire [2:0] pos = {1'b0, ph_b} + gl;
+        wire       hf  = w0_b ^ pos[2];
+        assign a_row[32*gl +: 32] = q_b[64*pos[1:0] + 32*hf +: 32];
       end
     end
   endgenerate
@@ -374,6 +442,7 @@ module NPU_GemmCore #(
   reg [127:0]          b_mem3 [0:(2<<BW_AW)-1];
   reg [127:0]          b_q0, b_q1, b_q2, b_q3;
   reg [1:0]            b_bank_d;
+  reg                  b_zero_d;                  // the row read is past KPAD: zero weights
   reg [127:0]          b_rdata;
   // one w_shift copy per pair: keeps the clock-enable fanout of each at
   // 25 shadow bits (dont_touch: synthesis would merge the equal registers)
@@ -394,16 +463,20 @@ module NPU_GemmCore #(
       b_q2     <= b_mem2[b_rd_word];
       b_q3     <= b_mem3[b_rd_word];
       b_bank_d <= b_rd_addr[1:0];
+      b_zero_d <= b_zero;
     end
   end
 
   always @(*) begin
-    case (b_bank_d)
-      2'd0:    b_rdata = b_q0;
-      2'd1:    b_rdata = b_q1;
-      2'd2:    b_rdata = b_q2;
-      default: b_rdata = b_q3;
-    endcase
+    if (ROWS % 16 != 0 && b_zero_d) b_rdata = 128'd0;
+    else begin
+      case (b_bank_d)
+        2'd0:    b_rdata = b_q0;
+        2'd1:    b_rdata = b_q1;
+        2'd2:    b_rdata = b_q2;
+        default: b_rdata = b_q3;
+      endcase
+    end
   end
 
   always @(posedge clk or negedge rst_n) begin
@@ -419,7 +492,7 @@ module NPU_GemmCore #(
   generate
     for (k = 0; k < ROWS; k = k + 1) begin : g_skew
       if (k == 0) begin : g_direct
-        assign a_skew[7:0]   = a_rdata[7:0];
+        assign a_skew[7:0]   = a_row[7:0];
         assign first_skew[0] = a_first_d;
       end
       else begin : g_delay
@@ -434,7 +507,7 @@ module NPU_GemmCore #(
             end
           end
           else begin
-            dly_a[0] <= a_rdata[8*k +: 8];
+            dly_a[0] <= a_row[8*k +: 8];
             dly_f[0] <= a_first_d;
             for (i = 1; i < k; i = i + 1) begin
               dly_a[i] <= dly_a[i-1];
