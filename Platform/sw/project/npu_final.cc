@@ -433,6 +433,15 @@ uint32_t Status(void) { return NPU_CMD(NPU_STATUS, 0u, 0u); }
 
 uint32_t Sync(void) { return NPU_CMD(NPU_SYNC, 0u, 0u); }
 
+bool g_bgout = false;
+bool g_bgout_err = false;
+
+void BgOutWait(void) {
+  if (!g_bgout) return;
+  g_bgout = false;
+  if (Sync() != 0) g_bgout_err = true;
+}
+
 // ---------------- elementwise ----------------
 //
 // A buffer: the column / scalar operands once at word 0 (X, then Y), then

@@ -182,6 +182,12 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
     if (fused) return kTfLiteError;   // the output may overlap the input, partly written
     if (j.ksplit) KSplitRestore(node, const_cast<int8_t*>(j.a));
   }
+  // on the CPU: a LayerNorm's y may still be going out (layer_norm_npu.cc LN_KEEP)
+  npu::BgOutWait();
+  if (npu::g_bgout_err) {
+    npu::g_bgout_err = false;
+    return kTfLiteError;
+  }
   if (alt != nullptr) LayoutFcInputToTensor(context, node, alt);
   return Reference().invoke(context, node);
 }

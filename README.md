@@ -177,3 +177,30 @@ LayerNorm 在 NPU 上以 EW 步驟串成管線：residual ADD → MEAN → SQD �
 
 **修改的檔案**
 `Platform/sw/project/attn_fuse.cc/.h`、`Platform/sw/project/layer_norm_npu.cc`
+
+### 優化：LayerNorm 的輸出留在 A buffer 給下一個 FC 用
+
+**問題**
+LayerNorm 的輸出 y 寫回 DDR 後，下一個 FC（Q/K/V 或 FFN Up）又用 LOAD_A 把同一份 y 讀回 A buffer。每個邊界大約多花 26k cycles，每筆推論有 15 個這樣的邊界。
+
+**修改內容**
+`layer_norm_npu.cc`：新增 keep 模式。條件是：管線版 LayerNorm、下一個 node 是讀 y 的 FULLY_CONNECTED，而且 A buffer 放得下。在這個模式下，每個 chunk 的最後一步直接把 y 寫進 A buffer 的固定位置（word 0 起，列距 C/16），排成 FC 會用的格式。LayerNorm 結束後（`KeepOut`）做兩件事：
+- 用一個 C=16 的 EW COPY 帶 RTERM，把 R bank 0 清成 0，因為 FC 的 ob=0，row term 必須是 0。
+- 用背景 EW COPY 把 y 從 A 寫回 DDR，給後面的 residual 用。
+
+接著設定 `g_aload`，讓 FC 跳過 LOAD_A，直接使用 A 裡的 y。
+`npu_final.cc/.h`：新增 `g_bgout` / `BgOutWait`。下一個 LOAD_A 會先等背景 COPY 寫完（`NoteCmd`），因為它要覆寫 A。LayerNorm 開始時和 FC 走 CPU 路徑前，也會先等 COPY 寫完。
+`fc_npu.cc`：走 CPU 參考實作前先呼叫 `BgOutWait`。
+`LN_KEEP=0` 可關閉這個優化。
+
+**正確性**
+- host 模型：5 筆公開測資的輸出和修改前逐 byte 相同；50 筆加 40 筆隨機輸入也和 TFLM 參考實作逐 byte 相同。重用 A buffer 的次數從 10 增加到 85。
+- host 模型不模擬 R bank，也不模擬背景執行的時序，所以另外用 RTL co-sim 檢查。做法是：先故意把 R bank 0 寫成非零，然後跑 KeepOut 序列，再跑一個重用 A 的 FC（125 × 512 × 512，oa ≠ 0），最後比對整個 8 MiB 記憶體。
+  - 無停頓、20% 停頓、40% AXI 停頓下都是 0 byte 不同。
+  - 拿掉清 R bank 那一步，就會有 39,089 byte 不同，確認這個測試抓得到錯誤。
+
+**效果**
+在 RTL 重放上，LN2 + FFN Up 從 645.2k 降到 619.2k cycles，LN3 + 下一層的 FC 從 411.6k 降到 385.2k cycles。背景 COPY 完全被 GEMM 蓋住，拿掉 COPY 的時間也幾乎一樣。估計 5 筆總共省約 20–30 ms。上板數據待補。
+
+**修改的檔案**
+`Platform/sw/project/layer_norm_npu.cc`、`Platform/sw/project/npu_final.cc/.h`、`Platform/sw/project/fc_npu.cc`

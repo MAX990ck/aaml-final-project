@@ -181,7 +181,16 @@ struct BLoaded {
 };
 extern BLoaded g_bload;
 extern int g_bprefetch;  // B tiles used from a prefetch (diagnostics)
+// A background EW_RUN (NPU_EW_BG) that writes out rows kept in the A buffer
+// (layer_norm_npu.cc: the LayerNorm output, then read by the next FC from
+// A): until it is waited for, nothing may overwrite those A words (a
+// LOAD_A waits for it here) or read its output from memory (the readers
+// call BgOutWait first). A wait that sees an NPU error sets g_bgout_err.
+extern bool g_bgout;
+extern bool g_bgout_err;
+void BgOutWait(void);
 inline void NoteCmd(uint32_t f7) {
+  if (f7 == NPU_LOAD_A && g_bgout) BgOutWait();
   if (f7 == NPU_LOAD_A || f7 == NPU_EW_RUN) g_aload.valid = false;
   if (f7 == NPU_LOAD_B) g_bload.valid = false;
 }

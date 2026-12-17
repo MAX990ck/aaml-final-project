@@ -42,6 +42,9 @@
 #ifndef LN_RES3
 #define LN_RES3 1        // residual RunPiped: next chunk's b whole at the last step
 #endif                   // (3 loads); 0: a and b in halves at steps 0, 2, 4, 5
+#ifndef LN_KEEP
+#define LN_KEEP 1        // y also stays in the A buffer for the next FC (KeepOut)
+#endif
 #ifndef LN_FUSE_RSUM
 #define LN_FUSE_RSUM 1   // the residual ADD / SQD keep their row sums on the NPU
 #endif                   // (NPU_EW_RSUMS): the MEAN after reads them, not A
@@ -124,6 +127,10 @@ struct Plan {
   // a constant attention's output projection), or -1; the row programs
   // read it as a column operand (ACOL) and do not load it
   int rowt;
+  // LN_KEEP: the next node is an FC reading y and y fits in the A buffer
+  // with the chunks: y stays there (its LOAD_A is skipped, npu::g_aload)
+  // and is written out by a background COPY
+  bool keep;
   LnProg prog[4];               // its programs: [down + 2 * row] (LN_PREPLAN)
 };
 
@@ -448,17 +455,28 @@ uint32_t FuseFlags(const Plan& p, int k) {
 }
 
 int RunPiped(const Plan& p, const int8_t* ia, const int8_t* ib, const int8_t* gamma,
-             const int8_t* beta, int8_t* y, bool down, int R, bool row) {
+             const int8_t* beta, int8_t* y, bool down, int R, bool row, bool keep) {
   const int C = p.C, cb = (C + 15) / 16;
   const int rmax = (NPU_A_WORDS - (row ? 3 : 2) * cb) / (4 * cb + 2);
   if (rmax < 1) return 0;
   const int nch = (R + rmax - 1) / rmax;
   const int rc = (R + nch - 1) / nch;
-  const int b1[2] = {0, 2 * rc * cb}, b2[2] = {rc * cb, 3 * rc * cb};
-  const int bm = 4 * rc * cb, br = bm + rc, bg = br + rc, bb = bg + cb, ba = bb + cb;
-  auto base = [&](int place, int par) {
+  // keep: y stays in the A buffer (LN_KEEP), rows at words 0.. as the next
+  // FC's LOAD_A puts them; chunk c's R1 is its own rows there, R2 after y
+  const int ry = keep ? R * cb : 0;
+  const int b1[2] = {0, 2 * rc * cb};
+  const int b2[2] = {keep ? ry : rc * cb, keep ? ry + rc * cb : 3 * rc * cb};
+  const int bm = keep ? ry + 2 * rc * cb : 4 * rc * cb, br = bm + rc, bg = br + rc, bb = bg + cb,
+            ba = bb + cb;
+  if (keep && ba + cb > NPU_A_WORDS) return 0;
+  auto r1 = [&](int c) {                       // chunk c's R1
+    if (!keep) return b1[c & 1];
+    return (down ? nch - 1 - c : c) * rc * cb;
+  };
+  auto base = [&](int place, int c) {
+    const int par = c & 1;
     switch (place) {
-      case kR1: return b1[par];
+      case kR1: return r1(c);
       case kR2: return b2[par];
       case kMRow: return bm;
       case kRRow: return br;
@@ -517,7 +535,7 @@ int RunPiped(const Plan& p, const int8_t* ia, const int8_t* ib, const int8_t* ga
     if (LN_RES3 && src) h0 = 0, hn = rt;
     if (hn < 1 || src == rsrc) return 0;
     const int8_t* in = src ? ib : ia;
-    const int dst = (src ? b2 : b1)[c & 1] + h0 * cb;
+    const int dst = (src ? b2[c & 1] : r1(c)) + h0 * cb;
     return npu::LoadA(in + (r0 + h0) * C, hn, C, 0, dst, flags);
   };
 
@@ -544,7 +562,7 @@ int RunPiped(const Plan& p, const int8_t* ia, const int8_t* ib, const int8_t* ga
       tnext = i + 2;
     }
     if (k == kThr0) {
-      r |= npu::EwRowThrToA(rt, C, b1[par], bm, ew);
+      r |= npu::EwRowThrToA(rt, C, r1(c), bm, ew);
     } else if (k == kThr2) {
       r |= npu::EwRowThrToA(rt, C, b2[par], br, ew);
     } else {
@@ -563,11 +581,15 @@ int RunPiped(const Plan& p, const int8_t* ia, const int8_t* ib, const int8_t* ga
 #if LN_BPREFETCH
         if (c + 1 == nch) r |= npu::PrefetchNow(0, 0);
 #endif
-        r |= npu::EwRun(mode, rt, C, base(xp, par), Step(PlaceMode(xp), cb), base(yp, par),
-                        Step(PlaceMode(yp), cb), y + r0 * C, 0, ew);
+        if (keep)                               // y to its rows in A (KeepOut writes it out)
+          r |= npu::EwRunToA(mode, rt, C, base(xp, c), Step(PlaceMode(xp), cb), base(yp, c),
+                             Step(PlaceMode(yp), cb), r1(c), cb, ew);
+        else
+          r |= npu::EwRun(mode, rt, C, base(xp, c), Step(PlaceMode(xp), cb), base(yp, c),
+                          Step(PlaceMode(yp), cb), y + r0 * C, 0, ew);
       } else {
-        r |= npu::EwRunToA(mode, rt, C, base(xp, par), Step(PlaceMode(xp), cb), base(yp, par),
-                           Step(PlaceMode(yp), cb), base(k < 0 ? kR1 : kStepPlace[k], par), cb, ew);
+        r |= npu::EwRunToA(mode, rt, C, base(xp, c), Step(PlaceMode(xp), cb), base(yp, c),
+                           Step(PlaceMode(yp), cb), base(k < 0 ? kR1 : kStepPlace[k], c), cb, ew);
       }
     }
   }
@@ -578,7 +600,7 @@ int RunPiped(const Plan& p, const int8_t* ia, const int8_t* ib, const int8_t* ga
 // RunPiped's calls as a program (LnProg; the same steps, loads and tables in
 // the same order, so the NPU sees the same commands). False: none (RunPiped
 // returns 0 there too).
-bool BuildProg(const Plan& p, bool down, bool row, LnProg* g) {
+bool BuildProg(const Plan& p, bool down, bool row, bool keep, LnProg* g) {
   g->n = 0;
   g->op = nullptr;
   const int R = p.R, C = p.C, cb = (C + 15) / 16;
@@ -586,11 +608,22 @@ bool BuildProg(const Plan& p, bool down, bool row, LnProg* g) {
   if (rmax < 1) return false;
   const int nch = (R + rmax - 1) / rmax;
   const int rc = (R + nch - 1) / nch;
-  const int b1[2] = {0, 2 * rc * cb}, b2[2] = {rc * cb, 3 * rc * cb};
-  const int bm = 4 * rc * cb, br = bm + rc, bg = br + rc, bb = bg + cb, ba = bb + cb;
-  auto base = [&](int place, int par) {
+  // keep: y stays in the A buffer (LN_KEEP), rows at words 0.. as the next
+  // FC's LOAD_A puts them; chunk c's R1 is its own rows there, R2 after y
+  const int ry = keep ? R * cb : 0;
+  const int b1[2] = {0, 2 * rc * cb};
+  const int b2[2] = {keep ? ry : rc * cb, keep ? ry + rc * cb : 3 * rc * cb};
+  const int bm = keep ? ry + 2 * rc * cb : 4 * rc * cb, br = bm + rc, bg = br + rc, bb = bg + cb,
+            ba = bb + cb;
+  if (keep && ba + cb > NPU_A_WORDS) return false;
+  auto r1 = [&](int c) {                       // chunk c's R1
+    if (!keep) return b1[c & 1];
+    return (down ? nch - 1 - c : c) * rc * cb;
+  };
+  auto base = [&](int place, int c) {
+    const int par = c & 1;
     switch (place) {
-      case kR1: return b1[par];
+      case kR1: return r1(c);
       case kR2: return b2[par];
       case kMRow: return bm;
       case kRRow: return br;
@@ -664,7 +697,7 @@ bool BuildProg(const Plan& p, bool down, bool row, LnProg* g) {
     int h0 = h ? half : 0, hn = h ? rt - half : half;
     if (LN_RES3 && src) h0 = 0, hn = rt;
     if (hn < 1 || src == rsrc) return;
-    load_a(src ? kPb : kPa, (r0 + h0) * C, hn, C, (src ? b2 : b1)[c & 1] + h0 * cb, flags);
+    load_a(src ? kPb : kPa, (r0 + h0) * C, hn, C, (src ? b2[c & 1] : r1(c)) + h0 * cb, flags);
   };
 
   load_a(kPGamma, 0, 1, C, bg, 0);
@@ -693,7 +726,7 @@ bool BuildProg(const Plan& p, bool down, bool row, LnProg* g) {
       uint32_t* v = put(kOpRowThr, kPAbs, nullptr, 0);
       v[0] = (uint32_t)rt;
       v[1] = (uint32_t)C;
-      v[2] = (uint32_t)(k == kThr0 ? b1[par] : b2[par]);
+      v[2] = (uint32_t)(k == kThr0 ? r1(c) : b2[par]);
       v[3] = (uint32_t)(k == kThr0 ? bm : br);
       v[4] = ew;
     } else {
@@ -703,19 +736,19 @@ bool BuildProg(const Plan& p, bool down, bool row, LnProg* g) {
       const int xt = e.swap ? in2 : in1, yt = e.swap ? in1 : in2;
       const int xp = PlaceR(p, xt, row), yp = PlaceR(p, yt, row);
       if (k == 9) chk = 2;
-      uint32_t* v = put(k == 9 ? kOpEw : kOpEwToA, k == 9 ? kPY : kPAbs, nullptr,
-                        k == 9 ? r0 * C : 0);
+      const bool to_y = k == 9 && !keep;        // keep: y to its rows in A
+      uint32_t* v = put(to_y ? kOpEw : kOpEwToA, to_y ? kPY : kPAbs, nullptr, to_y ? r0 * C : 0);
       v[0] = (uint32_t)e.arith_mode;
       v[1] = (uint32_t)rt;
       v[2] = (uint32_t)C;
-      v[3] = (uint32_t)base(xp, par);
+      v[3] = (uint32_t)base(xp, c);
       v[4] = Step(PlaceMode(xp), cb);
-      v[5] = (uint32_t)base(yp, par);
+      v[5] = (uint32_t)base(yp, c);
       v[6] = Step(PlaceMode(yp), cb);
-      if (k == 9) {
+      if (to_y) {
         v[7] = ew;
       } else {
-        v[7] = (uint32_t)base(k < 0 ? kR1 : kStepPlace[k], par);
+        v[7] = (uint32_t)(k == 9 ? r1(c) : base(k < 0 ? kR1 : kStepPlace[k], c));
         v[8] = (uint32_t)cb;
         v[9] = ew;
       }
@@ -763,6 +796,36 @@ int RunProg(const LnProg& g, const int8_t* ia, const int8_t* ib, const int8_t* g
   }
   if (r != 0) return wrote ? -1 : 0;
   return 1;
+}
+
+// LN_KEEP, after the steps: y is in the A buffer (rows at words 0.., row
+// step cb), as the next FC's LOAD_A would put it. Its R bank 0 rows (the
+// zero-point row terms ob * row sums, ob = 0 for the int8 FC weights) are
+// made 0 by an EW_RUN with NPU_EW_RTERM (ob 0), y goes out by a COPY in
+// the background (npu::g_bgout: waited for before A is overwritten or y is
+// read), and g_aload records it. False: an NPU error (y not written).
+// y (R x cb words), R2 for two chunks, the row and column places fit
+bool KeepFits(const Plan& p) {
+  const int R = p.R, cb = (p.C + 15) / 16;
+  for (int row = 0; row < 2; ++row) {
+    const int rmax = (NPU_A_WORDS - (row ? 3 : 2) * cb) / (4 * cb + 2);
+    if (rmax < 1) return false;
+    const int nch = (R + rmax - 1) / rmax, rc = (R + nch - 1) / nch;
+    if (R * cb + 2 * rc * cb + 2 * rc + 3 * cb > NPU_A_WORDS) return false;
+  }
+  return true;
+}
+
+bool KeepOut(const Plan& p, int8_t* y, int R) {
+  const int C = p.C, cb = (C + 15) / 16;
+  uint32_t r = NPU_CMD(NPU_SET_ZP, 0u, 0u);
+  r |= npu::EwRunToA(NPU_EWM_COPY, R, 16, 0, Step(npu::kEwFull, cb), 0, 0u, R * cb, 1,
+                     NPU_EW_RTERM | NPU_EW_RTBANK(0));
+  r |= npu::EwRun(NPU_EWM_COPY, R, C, 0, Step(npu::kEwFull, cb), 0, 0u, y, 0, NPU_EW_BG);
+  if (r != 0) return false;
+  npu::g_bgout = true;
+  npu::g_aload = {true, p.t[kY], y, C, R, C, 0};
+  return true;
 }
 
 // Returns 1 done, 0 nothing written (run unfused), -1 failed after y was
@@ -815,11 +878,13 @@ int Run(TfLiteContext* context, const Plan& p) {
 #endif
     // the program is for all p.R rows: fewer rows go through RunPiped
     const LnProg& g = p.prog[(down ? 1 : 0) + (row ? 2 : 0)];
-    const int rr = (g.op != nullptr && R == p.R)
-                       ? RunProg(g, ia, ib, gamma, beta, y)
-                       : RunPiped(p, ia, ib, gamma, beta, y, down, R, row != nullptr);
+    const bool keep = p.keep && R == p.R;
+    int rr = (g.op != nullptr && R == p.R)
+                 ? RunProg(g, ia, ib, gamma, beta, y)
+                 : RunPiped(p, ia, ib, gamma, beta, y, down, R, row != nullptr, keep);
     npu::SetPrefetch(nullptr);
     if (row != nullptr && rr != 0) AttnConstTaken(p.rowt);
+    if (rr == 1 && keep && !KeepOut(p, y, R)) rr = -1;
     return rr;
   }
   uint32_t r = npu::LoadA(gamma, 1, C, 0, base[kGCol]) | npu::LoadA(beta, 1, C, 0, base[kBCol]);
@@ -925,7 +990,8 @@ void LayerNormPrepare(TfLiteContext* context, const TfLiteNode* last_add) {
   q.state = Match(context, mean, &q) ? 1 : 2;
   q.start = mean;
   GraphView g;
-  if (q.state == 1 && GetGraphView(context, &g) && MatchResidual(g, i - (kSteps - 1), &q))
+  const bool gv = q.state == 1 && GetGraphView(context, &g);
+  if (gv && MatchResidual(g, i - (kSteps - 1), &q))
     q.start = q.add;
   if (q.state == 1) BuildOnChip(&q);
   // a residual input that a constant attention may leave as one row: its
@@ -933,11 +999,19 @@ void LayerNormPrepare(TfLiteContext* context, const TfLiteNode* last_add) {
   if (q.piped && q.res)
     for (int t : {q.ta, q.tb})
       if (q.rowt < 0 && OnlyReadBy(g, t, i - kSteps, i - kSteps) && AttnConstClaim(t)) q.rowt = t;
+  // y kept in A: the next node is an FC reading y (run, or skipped by a
+  // constant attention: nothing else uses the NPU before the FC that runs)
+  q.keep = false;
+  if (LN_KEEP && gv && q.piped && i + 1 < g.nops &&
+      NodeCode(g, i + 1) == tflite::BuiltinOperator_FULLY_CONNECTED &&
+      g.nar[i + 1].node.inputs != nullptr && g.nar[i + 1].node.inputs->size >= 1 &&
+      g.nar[i + 1].node.inputs->data[0] == q.t[kY])
+    q.keep = KeepFits(q);
 #if LN_PREPLAN && !LN_BPREFETCH
   if (q.piped) {
     for (int row = 0; row < (q.rowt >= 0 ? 2 : 1); ++row) {
-      BuildProg(q, false, row != 0, &q.prog[2 * row]);
-      BuildProg(q, true, row != 0, &q.prog[2 * row + 1]);
+      BuildProg(q, false, row != 0, q.keep, &q.prog[2 * row]);
+      BuildProg(q, true, row != 0, q.keep, &q.prog[2 * row + 1]);
     }
   }
 #endif
@@ -958,6 +1032,12 @@ void LayerNormPrepare(TfLiteContext* context, const TfLiteNode* last_add) {
 }
 
 int LayerNormEval(TfLiteContext* context, TfLiteNode* start) {
+  // an earlier LayerNorm's y still going out (LN_KEEP): this node may read it
+  if (npu::g_bgout) npu::BgOutWait();
+  if (npu::g_bgout_err) {
+    npu::g_bgout_err = false;
+    return -1;
+  }
   const Plan* p = npu::EwSupported(1) ? FindPlan(start) : nullptr;
   if (p == nullptr || p->state != 1) {
     AttnConstMaterialize();                     // a row left out: the node reads it
