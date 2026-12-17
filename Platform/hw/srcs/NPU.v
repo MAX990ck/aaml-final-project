@@ -14,6 +14,7 @@
 //   NPU
 //   +-- NPU_CmdQueue            u_cq      command queue (funct3 3), the command in c_*
 //   +-- NPU_Scoreboard          u_sb      background work slots, S_PREP hold
+//   +-- NPU_ToAAddr             u_toa     A address of output rows to A
 //   +-- NPU_GemmCore            u_core    A / B / C / Q / CT / R buffers,
 //   |   |                                 ROWS x 16 WS array (pack2), 4 PPU
 //   |   +-- NPU_GemmSeq, NPU_PEArray (NPU_PE), NPU_PPU
@@ -624,11 +625,9 @@ module NPU (
     reg          bg_half_r;                     //   its C / Q half
     reg  [1:0]   bg_cts_r;                      //   its CT slot
     reg          bg_err_r;                      // its bus error, not yet reported
-    reg  [14:0]  toa_addr_r;                    // its next 4-byte group
-    reg  [14:0]  toa_row_r;                     // first group of its row
-    reg  [9:0]   toa_cnt_r;                     // groups written in the row
-    reg  [12:0]  toa_step_r;                    // its row step (A words), from the job
-    reg  [9:0]   toa_len_r;                     // groups per row, from the job
+    wire [14:0]  toa_addr_r;                    // its next 4-byte group (u_toa)
+    wire [9:0]   toa_cnt_r;                     // groups written in the row
+    wire [9:0]   toa_len_r;                     // groups per row, from the job
 
     // rows / row length / stride of the job (combinational, from the command)
     reg  [11:0]  j_rows, j_rows_pad, j_len;
@@ -1335,6 +1334,22 @@ module NPU (
     wire is_load  = (job_r == C_LOAD_A) || (job_r == C_LOAD_B) || (job_r == C_LOAD_Q);
     wire is_cache = (job_r == C_CLEAN) || (job_r == C_FLUSH);
     wire is_sync  = (job_r == C_SYNC);
+    // the address of the output rows to A (toa_we, above): from the job's
+    // rs1 (first A word, A words per row) at S_EXEC of an EW_RUN, or of a
+    // RUN with rs2[10]; groups in order m, g, w
+    NPU_ToAAddr u_toa (
+        .clk      (clk),
+        .rst_n    (rst_n),
+        .start    (state_cs == S_EXEC && !is_load && (ew_job || run_toa_r)),
+        .cfg_base (job_addr_r[12:0]),
+        .cfg_step (job_addr_r[28:16]),
+        .cfg_nb   (ew_job ? ew_nb : nb_r),
+        .we       (toa_we),
+        .we2      (toa_we2),
+        .addr_r   (toa_addr_r),
+        .cnt_r    (toa_cnt_r),
+        .len_r    (toa_len_r)
+    );
     wire coh_need = job_coh_r && (coh_bytes_r != 32'd0);
     // in S_PREP: refuse the job; a RUN with drain behind needs the shape to
     // fit half a C (M * NB <= 512) and half a Q (NB <= 64). From rs2 (stable
@@ -1561,11 +1576,6 @@ module NPU (
             bg_half_r     <= 1'b0;
             bg_cts_r      <= 2'd0;
             bg_err_r      <= 1'b0;
-            toa_addr_r    <= 15'd0;
-            toa_row_r     <= 15'd0;
-            toa_cnt_r     <= 10'd0;
-            toa_step_r    <= 13'd0;
-            toa_len_r     <= 10'd0;
             ew_start_r    <= 1'b0;
             ew_seen_r     <= 1'b0;
             ew_toa_job_r  <= 1'b0;
@@ -1718,11 +1728,6 @@ module NPU (
                 else if (ew_job) begin
                     ew_start_r  <= 1'b1;
                     ow2_start_r <= !ew_toa_r;
-                    toa_addr_r  <= {job_addr_r[12:0], 2'b00};
-                    toa_row_r   <= {job_addr_r[12:0], 2'b00};
-                    toa_cnt_r   <= 10'd0;
-                    toa_step_r  <= job_addr_r[28:16];
-                    toa_len_r   <= {ew_nb, 2'b00};
                     rt_row_r    <= 10'd0;
                     rt_acc_r    <= 20'sd0;
                     rt_ob_r     <= ob_r;
@@ -1738,11 +1743,6 @@ module NPU (
                     ow_start_r   <= core_drain_r && !run_db_r && !run_toa_r;   // behind: at the hand-over
                     if (run_toa_r) begin         // C rows to A (rs1 as EW_RUN's to A)
                         ctoa_r     <= 1'b1;
-                        toa_addr_r <= {job_addr_r[12:0], 2'b00};
-                        toa_row_r  <= {job_addr_r[12:0], 2'b00};
-                        toa_cnt_r  <= 10'd0;
-                        toa_step_r <= job_addr_r[28:16];
-                        toa_len_r  <= {nb_r, 2'b00};
                     end
                     rc_addr_r    <= job_addr_r;
                     rc_stride_r  <= rd_stride_r;
@@ -1775,29 +1775,6 @@ module NPU (
                 async_err_r <= 1'b0;            // reported now
                 bg_err_r    <= 1'b0;
                 ewbg_err_r  <= 1'b0;
-            end
-            // EW output to A: groups in order m, g, w; ew_nb words per row
-            if (toa_we2) begin                  // even position, even row length: a pair never crosses
-                if (toa_cnt_r + 10'd2 == toa_len_r) begin
-                    toa_row_r  <= toa_row_r + {toa_step_r, 2'b00};
-                    toa_addr_r <= toa_row_r + {toa_step_r, 2'b00};
-                    toa_cnt_r  <= 10'd0;
-                end
-                else begin
-                    toa_addr_r <= toa_addr_r + 15'd2;
-                    toa_cnt_r  <= toa_cnt_r + 10'd2;
-                end
-            end
-            else if (toa_we) begin
-                if (toa_cnt_r + 10'd1 == toa_len_r) begin
-                    toa_row_r  <= toa_row_r + {toa_step_r, 2'b00};
-                    toa_addr_r <= toa_row_r + {toa_step_r, 2'b00};
-                    toa_cnt_r  <= 10'd0;
-                end
-                else begin
-                    toa_addr_r <= toa_addr_r + 15'd1;
-                    toa_cnt_r  <= toa_cnt_r + 10'd1;
-                end
             end
             // drain behind: the writer starts at the hand-over, the drain is
             // the background's from then on
