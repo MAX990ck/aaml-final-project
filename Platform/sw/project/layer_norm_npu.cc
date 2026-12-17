@@ -763,11 +763,21 @@ bool BuildProg(const Plan& p, bool down, bool row, bool keep, LnProg* g) {
 int RunProg(const LnProg& g, const int8_t* ia, const int8_t* ib, const int8_t* gamma,
             const int8_t* beta, int8_t* y) {
   const int8_t* const ptr[kPtrs] = {nullptr, ia, ib, gamma, beta, y};
+  // queued (npu::QBegin): the errors so far are known at a QEnd; the first
+  // check before y is written waits for them
   uint32_t r = 0;
   bool wrote = false;
+  npu::QBegin();
   for (const LnOp *o = g.op, *e = g.op + g.n; o != e; ++o) {
     if (o->chk != 0) {
-      if (r != 0) return wrote ? -1 : 0;
+      if (o->chk == 2 && !wrote) {
+        r |= npu::QEnd();
+        npu::QBegin();
+      }
+      if (r != 0) {
+        (void)npu::QEnd();
+        return wrote ? -1 : 0;
+      }
       if (o->chk == 2) wrote = true;
     }
     const uint32_t* v = o->v;
@@ -794,6 +804,7 @@ int RunProg(const LnProg& g, const int8_t* ia, const int8_t* ib, const int8_t* g
         break;
     }
   }
+  r |= npu::QEnd();
   if (r != 0) return wrote ? -1 : 0;
   return 1;
 }

@@ -73,8 +73,18 @@ Coherence：一段範圍不到 16 條 line 時逐條 clean / flush（約 40 cycl
 | 16 | EW_RUN | 輸出位址（列距同 SET_STRIDE rs2；RSUM 每列 4 bytes、STAT 8 bytes）；[3] = 1 時為 `列距(A words) << 16 \| 起始 A word` | [0] coherence、[2] 和 async LOAD_A 並行、[3] = 1：輸出寫回 A buffer（同 LOAD_A 的排列，可以就是本次的 X / Y 區域：每個 word 先讀後寫；不做 coherence，不和 async load 並行），給下一個 EW_RUN 當運算元（LayerNorm 融合）；ARITH 8 lanes，寫回 A 時每 cycle 2 words（8 bytes）；[4] = 1（RSUM）：每列紀錄的 word 0 改成「門檻 ≤ 列和的個數 − 128」（ARITH 門檻表；LayerNorm 的 MEAN 直接寫成列運算元）；[5] lane table set；[6] = 1：背景執行（開始後指令就完成；不衝突的 GEMM、載入可同時進行；輸出走自己的 OutWriter；錯誤由下一個工作或 SYNC 回報）；[9] = 1（搭配 [3]）：每列 C 個輸出 byte 的和另外寫進 EW core 的 row-sum RAM（列長 ≥ 64 bytes）；[10] = 1（RSUM 搭配 [4]）：列和改從 row-sum RAM 取（前一個帶 [9] 的 EW_RUN 的各列），不讀 A buffer（LayerNorm 的 MEAN） |
 | 17 | SYNC | — | 等所有背景工作（async load、背景 RUN、背景寫回、背景 EW）做完；有未回報的 bus error 回 NPU_BUS |
 | 18 | STATUS | — | 立即回傳 {背景 RUN, 背景 EW, 背景寫回, async load}（bit 3..0） |
+| 19 | QDRAIN | — | 等佇列裡的指令都做完；回傳其中第一個錯誤（NPU_ERR / NPU_BUS）並清除，沒有錯誤回 0 |
 
-funct3 = 0 是 COMP（回傳 rs1 + rs2 + funct7）。每個指令 CPU 都會等它完成；軟體端見 `sw/project/npu_final.{h,cc}`（tiling 與 coherence 策略）、`fc_npu.cc`、`tflm_patches/.../batch_matmul.cc`。
+funct3 = 0 是 COMP（回傳 rs1 + rs2 + funct7）。
+
+**指令佇列（funct3 = 3）**：同樣的指令改用 funct3 = 3 送出時，下列指令會放進 16 筆的佇列：設定指令（00–08）、不帶 [0] 的 LOAD_A / LOAD_B / LOAD_Q / RUN，以及不做 coherence 的 EW_RUN。CPU 下一個 cycle 就能繼續（回傳 0），NPU 依序執行；佇列滿時 CPU 會等。
+- 其他指令（funct3 = 3 送出的也一樣）會等佇列清空才執行，並照常回傳結果。
+- 需要 D-cache 的工作（CLEAN、FLUSH、帶 [0] 的工作）一定直接執行，因為一致性埠只在 CPU 停在 NPU 指令上時運作（`dcache_coh_port.v`）。
+- 佇列裡第一個錯誤會被記下來，之後排隊的指令全部丟棄。SYNC 會回報這個錯誤但不清除，QDRAIN 回報並清除。
+- funct3 = 2 維持原本「立即完成、回傳 0」的行為（`cfu.cc` 的 AXI write）。
+- 直接指令經過指令暫存器，比原本晚 1 個 cycle 開始。
+
+除了排進佇列的指令，CPU 都會等指令完成；軟體端見 `sw/project/npu_final.{h,cc}`（tiling 與 coherence 策略）、`fc_npu.cc`、`tflm_patches/.../batch_matmul.cc`。
 
 ## 4. 驗證
 
@@ -92,3 +102,7 @@ funct3 = 0 是 COMP（回傳 rs1 + rs2 + funct7）。每個指令 CPU 都會等�
 | `sim/soc_sim/` | 真 CPU RTL + D-cache coherence（含 set walk）+ NPU，跑 `npu_final.cc` driver（`main_sim.cc` GEMM、`main_ew.cc` elementwise、`main_dm.cc` copy / transpose / row sum / softmax） |
 
 執行指令寫在各 testbench 檔頭。
+
+**已知限制**：EW_RUN 寫回 A 並帶 row terms（rs2[7]）時，若 ob ≠ 0，部分列長會算錯 row terms。例如 C = 40、41 錯誤，C = 32、48、64、125、128 正確（以 `tb_npu_ew` 的 `run_att` 改參數重現；ob = 0 時一律正確）。正式的 driver 只在 ob = 0 時使用這個功能（LayerNorm 的 `KeepOut` 清 R bank），ob ≠ 0 只出現在預設關閉的片上 attention（`ATTN_ON_CHIP`）。開啟它之前要先修正。
+
+`tb_npu_ew` 的 att 案例原本會失敗，原因是 testbench 的參考路徑在設定 B 的列距之前就先 LOAD_B，不是硬體錯誤，已修正。

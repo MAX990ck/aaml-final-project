@@ -21,6 +21,7 @@
 #include "cfu.h"
 
 #define NPU_F3 1
+#define NPU_F3Q 3           // queued (NPU.v "Command queue")
 
 #define NPU_SET_SHAPE 0x00   // rs1 = M, rs2 = N << 16 | K
 #define NPU_SET_QUANT 0x01   // rs1 = act_max << 16 | act_min << 8 | out_zp (bytes),
@@ -44,6 +45,7 @@
 #define NPU_SYNC 0x17        // wait for all background work; NPU_BUS on its bus error
 #define NPU_STATUS 0x18      // at once: bit 3 RUN computing in the background, 2 EW in the
                              // background, 1 drain behind, 0 async load
+#define NPU_QDRAIN 0x19      // waits for every queued command; their first error, else 0
 
 #define NPU_Q_UNIFORM 1u     // SET_QUANT: mult / shift from SET_MULT
 #define NPU_Q_ZP 2u          // SET_QUANT: zero-point terms (oa, ob, kconst)
@@ -195,7 +197,82 @@ inline void NoteCmd(uint32_t f7) {
   if (f7 == NPU_LOAD_B) g_bload.valid = false;
 }
 
-#define NPU_CMD(f7, a, b) (npu::NoteCmd(f7), cfu_raw_op(NPU_F3, f7, (a), (b)))
+// The settings commands (SET_SHAPE .. SET_EWY) only write registers that
+// nothing else writes (NPU.v, "Settings"), and their result depends on
+// rs1 / rs2 alone: one sent again with the operands of the last one of its
+// kind is not sent (NPU_CFG_SKIP=0 sends every one). Reset clears g_cfg.
+#ifndef NPU_CFG_SKIP
+#define NPU_CFG_SKIP 1
+#endif
+struct CfgLast {
+  bool valid;
+  CfuWord rs1, rs2;
+  uint32_t res;
+};
+extern CfgLast g_cfg[NPU_SET_EWY + 1];
+extern uint32_t g_cfg_skips;   // settings commands not sent (diagnostics)
+inline void CfgForget(void) {
+  for (int i = 0; i <= NPU_SET_EWY; ++i) g_cfg[i].valid = false;
+}
+
+// The command queue (NPU.v "Command queue"): while g_q is set, the settings
+// commands, LOAD_A / B / Q, RUN and EW_RUN go with funct3 3: the NPU queues
+// them and the CPU goes on at once (they return 0); one with D-cache work
+// still runs directly. Anything else waits for the queued commands. The
+// first error of a queued command is returned by SYNC (it stays) and by QEnd
+// (QDRAIN: then cleared), and the queued commands after it do not run. Only code that neither reads nor
+// writes the NPU's data from the CPU before QEnd sets g_q (QBegin).
+// NPU_QUEUE=0: every command runs directly.
+#ifndef NPU_QUEUE
+#define NPU_QUEUE 1
+#endif
+extern bool g_q;
+#define NPU_QABLE_(f7) \
+  ((f7) <= NPU_SET_EWY || ((f7) >= NPU_LOAD_A && (f7) <= NPU_RUN) || (f7) == NPU_EW_RUN)
+#define NPU_ISSUE_(f7, a, b)                                          \
+  ((NPU_QUEUE && NPU_QABLE_(f7) && npu::g_q) ? cfu_raw_op(NPU_F3Q, f7, a, b) \
+                                             : cfu_raw_op(NPU_F3, f7, a, b))
+
+#if NPU_CFG_SKIP
+#define NPU_CMD(f7, a, b)                                                     \
+  __extension__({                                                             \
+    const CfuWord npu_a_ = (CfuWord)(a), npu_b_ = (CfuWord)(b);               \
+    uint32_t npu_r_;                                                          \
+    if ((f7) <= NPU_SET_EWY) {                                                \
+      npu::CfgLast& npu_l_ = npu::g_cfg[(f7) <= NPU_SET_EWY ? (f7) : 0];      \
+      if (npu_l_.valid && npu_l_.rs1 == npu_a_ && npu_l_.rs2 == npu_b_) {     \
+        npu_r_ = npu_l_.res;                                                  \
+        ++npu::g_cfg_skips;                                                   \
+      } else {                                                                \
+        npu_r_ = NPU_ISSUE_(f7, npu_a_, npu_b_);                              \
+        npu_l_.valid = true;                                                  \
+        npu_l_.rs1 = npu_a_;                                                  \
+        npu_l_.rs2 = npu_b_;                                                  \
+        npu_l_.res = npu_r_;                                                  \
+      }                                                                       \
+    } else {                                                                  \
+      npu::NoteCmd(f7);                                                       \
+      npu_r_ = NPU_ISSUE_(f7, npu_a_, npu_b_);                                \
+    }                                                                         \
+    npu_r_;                                                                   \
+  })
+#else
+#define NPU_CMD(f7, a, b)                                                     \
+  __extension__({                                                             \
+    const CfuWord npu_a_ = (CfuWord)(a), npu_b_ = (CfuWord)(b);               \
+    npu::NoteCmd(f7);                                                         \
+    NPU_ISSUE_(f7, npu_a_, npu_b_);                                           \
+  })
+#endif
+
+// Queue the commands from here (NPU_QUEUE); QEnd: wait for them, their
+// first error or 0.
+inline void QBegin(void) { g_q = NPU_QUEUE != 0; }
+inline uint32_t QEnd(void) {
+  if (!g_q) return 0;
+  g_q = false;
+  return NPU_CMD(NPU_QDRAIN, 0u, 0u);
+}
 
 inline uint32_t PerfRead(uint32_t i) { return NPU_CMD(NPU_PERF, i, 0); }
 inline void PerfClear() { (void)NPU_CMD(NPU_PERF, 0, 1); }

@@ -14,6 +14,7 @@
 #include "tflm_ops.h"
 void npu_model_stats(long* cmds, long* toa);
 alignas(16) static uint8_t arena[24 << 20];
+unsigned npu_model_queued(void);
 int main(int argc, char** argv) {
   const tflite::Model* model = tflite::GetModel(g_model);
   ProjectOpResolver resolver;
@@ -32,7 +33,7 @@ int main(int argc, char** argv) {
     model_io_verify_output(out, s);
   }
   long c, t; npu_model_stats(&c, &t);
-  printf("LayerNorm row parameters on chip: %d, attention tails beside the FC: %d, A loads reused: %d, attention on chip: %d, B prefetched: %d\n", layer_norm_onchip_count(), attn_tail_count(), npu::g_areuse, attn_onchip_count(), npu::g_bprefetch);
+  printf("LayerNorm row parameters on chip: %d, attention tails beside the FC: %d, A loads reused: %d, attention on chip: %d, B prefetched: %d, settings not sent: %u, queued: %u\n", layer_norm_onchip_count(), attn_tail_count(), npu::g_areuse, attn_onchip_count(), npu::g_bprefetch, (unsigned)npu::g_cfg_skips, npu_model_queued());
   printf("LayerNorm fused: %d, attention chains fused: %d, head transposes folded: %d, RESHAPE without copy: %d, NPU commands %ld, EW to A %ld\n",
          layer_norm_fused_count(), attn_fused_count(), layout_fused_count(), data_move_alias_count(), c, t);
   printf("FFN K split: %d pairs, %d runs\n", ksplit_plans(), ksplit_runs());

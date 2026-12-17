@@ -3,12 +3,13 @@
 // Module Name: NPU
 // Description: Final project NPU: an int8 GEMM coprocessor (CUSTOM-0) for the
 // FULLY_CONNECTED and BATCH_MATMUL layers of BERT. The CPU drives it with
-// blocking custom instructions: it sets the shape and the quantization of a
-// tile, loads A, B and the per-channel quant params into on-chip buffers
-// (2-D DMA, any alignment, with the hardware zero-point sums), then runs the
-// tile; the int8 result goes back to memory row by row. While a command runs
-// the CPU waits on it, and the D-cache is kept coherent through the
-// coherence port (range clean / flush, Lab 5).
+// custom instructions (blocking, or queued: "Command queue"): it sets the
+// shape and the quantization of a tile, loads A, B and the per-channel quant
+// params into on-chip buffers (2-D DMA, any alignment, with the hardware
+// zero-point sums), then runs the tile; the int8 result goes back to memory
+// row by row. While a direct command runs the CPU waits on it, and the
+// D-cache is kept coherent through the coherence port (range clean / flush,
+// Lab 5).
 //
 //   NPU
 //   +-- NPU_GemmCore            u_core    A / B / C / Q / CT / R buffers,
@@ -143,7 +144,16 @@
 //                  one of them had a bus error not yet reported, else 0
 //   18 STATUS      returns at once {RUN computing in the background, EW in
 //                  the background, drain behind, async load} in bits 3..0
+//   19 QDRAIN      waits for every queued command; returns the first error
+//                  of one (NPU_ERR / NPU_BUS) and clears it, else 0
 //   funct3 = 0: COMP, returns rs1 + rs2 + funct7 (bring-up check).
+//   funct3 = 3: the same commands, queued ("Command queue"): a settings
+//   command, LOAD_A / B / Q or RUN without rs2[0], or an EW_RUN without
+//   D-cache work completes for the CPU the next cycle (returns 0) and runs
+//   in order after the queued commands before it (16 deep; the CPU waits
+//   when it is full). Any other command waits for the queued ones, then runs
+//   as with funct3 = 1. SYNC also returns a queued command's error (it
+//   stays for QDRAIN); after an error the queued commands are dropped.
 //   Any other command completes at once and returns 0.
 //
 // Top FSM
@@ -176,8 +186,9 @@
 //   7 GemmCore busy cycles
 //
 // Completion is an event: NPU_done and NPU_out are registered on the same
-// edge, once per command; the CPU keeps rs1 / rs2 / funct3 / funct7 until
-// then.
+// edge, once per CPU command (a queued one: when it is queued); the CPU keeps
+// rs1 / rs2 / funct3 / funct7 until then. A command runs from the command
+// register c_*, one cycle after NPU_start (or after the queued commands).
 //
 // Author: final project NPU
 // History: 2026-12-10  first version (replaces the Lab 5 GEMV NPU)
@@ -205,6 +216,8 @@
 //                      through the thresholds (rs2[4]); table load base
 //          2026-12-17  EW_RUN to A rs2[9]: row sums to the EW core; RSUM
 //                      rs2[10] from them (LayerNorm MEAN without an A pass)
+//          2026-12-17  command queue (funct3 = 3, 16 deep) and QDRAIN: the CPU
+//                      issues the next commands while a job runs
 //////////////////////////////////////////////////////////////////////////////////
 
 
@@ -213,8 +226,8 @@ module NPU (
     input clk,                                  // Rising-edge clock
     input rst_n,                                // Active-low reset
 
-    // CPU interface: NPU_start is taken in IDLE; NPU_done pulses once per
-    // command with NPU_out
+    // CPU interface: NPU_start pulses once per command (the ports hold until
+    // NPU_done); NPU_done pulses once per command with NPU_out
     input      [31:0] rs1_i,
     input      [31:0] rs2_i,
     output reg [31:0] NPU_out,
@@ -354,14 +367,121 @@ module NPU (
     reg                ew_yp_r;                 // OUT: row parameters from STAT
 
     // ==================================================================
+    // Command queue (funct3 = 3)
+    // ==================================================================
+    // The CPU's command (NPU_start; the ports hold until NPU_done) either
+    // goes into the queue or runs directly:
+    //   queued   funct3 3 and a settings command, LOAD_A / B / Q or RUN
+    //            without rs2[0], or EW_RUN without D-cache work: done the
+    //            next cycle (returns 0) unless the queue is full, then the
+    //            CPU goes on while the NPU runs it
+    //   direct   anything else (funct3 3 included; funct3 2 still completes
+    //            at once: cfu.cc's AXI write): it waits for every queued
+    //            command, then runs as before and returns its result. The
+    //            D-cache work (CLEAN, FLUSH, a job's rs2[0]) is always direct:
+    //            the coherence port runs only while the CPU waits in EX
+    //            (dcache_coh_port)
+    // The command the FSM below takes is in c_* (the queue's head or the
+    // CPU's direct command) until it is done. The first error of a queued
+    // command (NPU_ERR / NPU_BUS) is kept; the queued commands after it are
+    // dropped; SYNC returns it (it stays), QDRAIN (19, direct) returns it and
+    // clears it.
+    localparam integer  QD = 16;
+    localparam [2:0]    F3_QUE   = 3'd3;
+    localparam [6:0]    C_QDRAIN = 7'h19;
+
+    wire [6:0]  cpu_f7    = funct7_i[6:0];
+    wire        cpu_qable = (funct3_i[2:0] == F3_QUE) &&
+                            ((cpu_f7 <= 7'h08) ||
+                             ((cpu_f7 == 7'h10 || cpu_f7 == 7'h11 || cpu_f7 == 7'h12 ||
+                               cpu_f7 == 7'h13) && !rs2_i[0]) ||
+                             (cpu_f7 == 7'h16 && (!rs2_i[0] || rs2_i[3])));
+
+    reg  [70:0] q_mem [0:QD-1];                 // {funct7, rs1, rs2}
+    reg  [3:0]  q_wp_r, q_rp_r;
+    reg  [4:0]  q_n_r;
+    wire        q_empty = (q_n_r == 5'd0);
+    wire        q_full  = (q_n_r == QD);
+    wire [70:0] q_head  = q_mem[q_rp_r];
+
+    reg         cpu_pend_r;                     // the CPU's command waits
+    reg         c_busy_r, c_q_r, c_start_r;     // c_* holds a command (from the queue)
+    reg  [6:0]  c_f7_r;
+    reg  [2:0]  c_f3_r;
+    reg  [31:0] c_rs1_r, c_rs2_r;
+    reg  [31:0] q_err_r;
+    wire        command_done;                   // the FSM's completion (below)
+
+    wire        cpu_req  = NPU_start || cpu_pend_r;
+    wire        q_push   = cpu_req && cpu_qable && !q_full;
+    wire        c_ld_q   = !c_busy_r && !q_empty;
+    wire        q_drop   = c_ld_q && (q_err_r != 32'd0);
+    wire        c_ld_cpu = !c_busy_r && q_empty && cpu_req && !cpu_qable;
+
+    always @(posedge clk) begin
+        if (q_push) q_mem[q_wp_r] <= {cpu_f7, rs1_i, rs2_i};
+    end
+
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            q_wp_r     <= 4'd0;
+            q_rp_r     <= 4'd0;
+            q_n_r      <= 5'd0;
+            cpu_pend_r <= 1'b0;
+            c_busy_r   <= 1'b0;
+            c_q_r      <= 1'b0;
+            c_start_r  <= 1'b0;
+            c_f7_r     <= 7'd0;
+            c_f3_r     <= 3'd0;
+            c_rs1_r    <= 32'd0;
+            c_rs2_r    <= 32'd0;
+        end
+        else begin
+            c_start_r  <= 1'b0;
+            cpu_pend_r <= cpu_req && !q_push && !c_ld_cpu;
+            if (q_push) q_wp_r <= q_wp_r + 4'd1;
+            if (c_ld_q) q_rp_r <= q_rp_r + 4'd1;
+            q_n_r <= q_n_r + {4'd0, q_push} - {4'd0, c_ld_q};
+            if (c_ld_q && !q_drop) begin
+                c_f7_r    <= q_head[70:64];
+                c_rs1_r   <= q_head[63:32];
+                c_rs2_r   <= q_head[31:0];
+                c_f3_r    <= 3'd1;
+                c_q_r     <= 1'b1;
+                c_busy_r  <= 1'b1;
+                c_start_r <= 1'b1;
+            end
+            else if (c_ld_cpu) begin
+                c_f7_r    <= cpu_f7;
+                c_rs1_r   <= rs1_i;
+                c_rs2_r   <= rs2_i;
+                c_f3_r    <= (funct3_i[2:0] == F3_QUE) ? 3'd1 : funct3_i[2:0];
+                c_q_r     <= 1'b0;
+                c_busy_r  <= 1'b1;
+                c_start_r <= 1'b1;
+            end
+            else if (command_done) begin
+                c_busy_r  <= 1'b0;
+            end
+        end
+    end
+
+    // the FSM's view of the command
+    wire [31:0] c_rs1    = c_rs1_r;
+    wire [31:0] c_rs2    = c_rs2_r;
+    wire [3:0]  c_f3     = {1'b0, c_f3_r};
+    wire [31:0] c_f7w    = {25'd0, c_f7_r};
+    wire        c_start  = c_start_r;
+
+    // ==================================================================
     // Command decode
     // ==================================================================
     reg  [2:0]  state_cs, state_ns;
 
-    wire [6:0]  f7         = funct7_i[6:0];
-    wire        cmd_accept = (state_cs == S_IDLE) && NPU_start;
-    wire        cmd_comp   = cmd_accept && (funct3_i[2:0] == F3_COMP);
-    wire        cmd_npu    = cmd_accept && (funct3_i[2:0] == F3_NPU);
+    wire [6:0]  f7         = c_f7w[6:0];
+    wire        cmd_accept = (state_cs == S_IDLE) && c_start;
+    wire        cmd_comp   = cmd_accept && (c_f3[2:0] == F3_COMP);
+    wire        cmd_npu    = cmd_accept && (c_f3[2:0] == F3_NPU);
     wire        cmd_shape  = cmd_npu && (f7 == C_SET_SHAPE);
     wire        cmd_ewshape = cmd_npu && (f7 == C_SET_EWSHAPE);
     wire        cmd_perf   = cmd_npu && (f7 == C_PERF);
@@ -371,23 +491,23 @@ module NPU (
                                          f7 == C_EW_RUN || f7 == C_SYNC);
 
     // SET_SHAPE check (from rs1 / rs2 directly)
-    wire [15:0] sh_k   = rs2_i[15:0];
-    wire [15:0] sh_n   = rs2_i[31:16];
+    wire [15:0] sh_k   = c_rs2[15:0];
+    wire [15:0] sh_n   = c_rs2[31:16];
     wire [12:0] sh_kb  = (sh_k[12:0] + 13'd15) >> 4;
     wire [12:0] sh_nb  = (sh_n[12:0] + 13'd15) >> 4;
-    wire        sh_ok  = (rs1_i >= 32'd1) && (rs1_i <= 32'd1023) &&
+    wire        sh_ok  = (c_rs1 >= 32'd1) && (c_rs1 <= 32'd1023) &&
                          (sh_k >= 16'd1) && (sh_k <= 16'd2048) &&
                          (sh_n >= 16'd1) && (sh_n <= 16'd2048) &&
-                         (rs1_i[9:0] * sh_kb <= 23'd8192) &&
+                         (c_rs1[9:0] * sh_kb <= 23'd8192) &&
                          (sh_nb * sh_kb <= 26'd128) &&
-                         (rs1_i[9:0] * sh_nb <= 23'd1024);
+                         (c_rs1[9:0] * sh_nb <= 23'd1024);
     // drain behind: C half of 512 words, Q half of 1024 channels
-    wire        sh_half = (rs1_i[9:0] * sh_nb <= 23'd512) && (sh_nb <= 13'd64);
+    wire        sh_half = (c_rs1[9:0] * sh_nb <= 23'd512) && (sh_nb <= 13'd64);
 
     // SET_EWSHAPE check
-    wire        ew_sh_ok = (rs1_i >= 32'd1) && (rs1_i <= 32'd1023) &&
-                           (rs2_i[15:0] >= 16'd1) && (rs2_i[15:0] <= 16'd2048) &&
-                           (rs2_i[31:19] == 13'd0);                  // modes 0..7
+    wire        ew_sh_ok = (c_rs1 >= 32'd1) && (c_rs1 <= 32'd1023) &&
+                           (c_rs2[15:0] >= 16'd1) && (c_rs2[15:0] <= 16'd2048) &&
+                           (c_rs2[31:19] == 13'd0);                  // modes 0..7
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -427,7 +547,7 @@ module NPU (
         else if (cmd_npu) begin
             case (f7)
                 C_SET_SHAPE: begin
-                    m_r        <= rs1_i[9:0];
+                    m_r        <= c_rs1[9:0];
                     k_r        <= sh_k[11:0];
                     n_r        <= sh_n[11:0];
                     kb_r       <= sh_kb[7:0];
@@ -436,45 +556,45 @@ module NPU (
                     half_ok_r  <= sh_ok && sh_half;
                 end
                 C_SET_QUANT: begin
-                    out_zp_r  <= rs1_i[7:0];
-                    act_min_r <= rs1_i[15:8];
-                    act_max_r <= rs1_i[23:16];
-                    q_uni_r   <= rs2_i[0];
-                    zp_en_r   <= rs2_i[1];
-                    q_bias_r  <= rs2_i[2];
+                    out_zp_r  <= c_rs1[7:0];
+                    act_min_r <= c_rs1[15:8];
+                    act_max_r <= c_rs1[23:16];
+                    q_uni_r   <= c_rs2[0];
+                    zp_en_r   <= c_rs2[1];
+                    q_bias_r  <= c_rs2[2];
                 end
                 C_SET_MULT: begin
-                    mult_r  <= rs1_i;
-                    shift_r <= rs2_i[5:0];
+                    mult_r  <= c_rs1;
+                    shift_r <= c_rs2[5:0];
                 end
                 C_SET_ZP: begin
-                    oa_r <= rs1_i[9:0];
-                    ob_r <= rs2_i[9:0];
+                    oa_r <= c_rs1[9:0];
+                    ob_r <= c_rs2[9:0];
                 end
                 C_SET_KCONST: begin
-                    kconst_r <= rs1_i;
+                    kconst_r <= c_rs1;
                 end
                 C_SET_STRIDE: begin
-                    ld_stride_r <= rs1_i[23:0];
-                    c_stride_r  <= rs2_i[23:0];
+                    ld_stride_r <= c_rs1[23:0];
+                    c_stride_r  <= c_rs2[23:0];
                 end
                 C_SET_EWSHAPE: begin
-                    ew_rows_r <= rs1_i[9:0];
-                    ew_cols_r <= rs2_i[11:0];
-                    ew_cb_r   <= (rs2_i[12:0] + 13'd15) >> 4;
-                    ew_mode_r <= rs2_i[18:16];
+                    ew_rows_r <= c_rs1[9:0];
+                    ew_cols_r <= c_rs2[11:0];
+                    ew_cb_r   <= (c_rs2[12:0] + 13'd15) >> 4;
+                    ew_mode_r <= c_rs2[18:16];
                     ew_ok_r   <= ew_sh_ok;
                 end
                 C_SET_EWX: begin
-                    ew_xb_r <= rs1_i[12:0];
-                    ew_xr_r <= rs2_i[12:0];
-                    ew_xc_r <= rs2_i[16];
+                    ew_xb_r <= c_rs1[12:0];
+                    ew_xr_r <= c_rs2[12:0];
+                    ew_xc_r <= c_rs2[16];
                 end
                 C_SET_EWY: begin
-                    ew_yb_r <= rs1_i[12:0];
-                    ew_yr_r <= rs2_i[12:0];
-                    ew_yc_r <= rs2_i[16];
-                    ew_yp_r <= rs2_i[17];
+                    ew_yb_r <= c_rs1[12:0];
+                    ew_yr_r <= c_rs2[12:0];
+                    ew_yc_r <= c_rs2[16];
+                    ew_yp_r <= c_rs2[17];
                 end
                 default: begin
                 end
@@ -556,7 +676,7 @@ module NPU (
         j_stride   = ld_stride_r;
         case (job_r)
             C_LOAD_B: begin
-                if (rs2_i[1]) begin             // K rows of N
+                if (c_rs2[1]) begin             // K rows of N
                     j_mode     = LD_KXN;
                     j_rows     = k_r;
                     j_rows_pad = {kb_r, 4'b0000};
@@ -575,8 +695,8 @@ module NPU (
                 j_mode     = LD_Q;
                 j_rows     = n_r;
                 j_rows_pad = n_r;
-                j_len      = rs2_i[1] ? 12'd4 : 12'd16;   // bias only / record
-                j_groups   = rs2_i[1] ? 10'd1 : 10'd4;
+                j_len      = c_rs2[1] ? 12'd4 : 12'd16;   // bias only / record
+                j_groups   = c_rs2[1] ? 10'd1 : 10'd4;
                 j_stride   = 24'd0;
             end
             C_RUN: begin                        // the C range: M rows of N
@@ -1301,11 +1421,11 @@ module NPU (
     // in S_PREP: refuse the job; a RUN with drain behind needs the shape to
     // fit half a C (M * NB <= 512) and half a Q (NB <= 64). From rs2 (stable
     // for the command): run_db_r is only latched in S_PREP.
-    wire run_db_now = (job_r == C_RUN) && rs2_i[4] && (rs2_i[2:1] == 2'b11);
+    wire run_db_now = (job_r == C_RUN) && c_rs2[4] && (c_rs2[2:1] == 2'b11);
     // R bank 1 (LOAD_A rs2[3], RUN rs2[8]) holds rows 512.. of bank 0: M <= 512
     wire rbank_bad = (m_r > 10'd512) &&
-                     (((job_r == C_LOAD_A) && !rs2_i[1] && rs2_i[3]) || ((job_r == C_RUN) && rs2_i[8]));
-    wire run_toa_bad = (job_r == C_RUN) && rs2_i[10] && (rs2_i[4] || !rs2_i[2]);
+                     (((job_r == C_LOAD_A) && !c_rs2[1] && c_rs2[3]) || ((job_r == C_RUN) && c_rs2[8]));
+    wire run_toa_bad = (job_r == C_RUN) && c_rs2[10] && (c_rs2[4] || !c_rs2[2]);
     wire prep_bad = ew_job ? !ew_ok_r : run_toa_bad ||
                     ((!is_cache && !is_sync && !shape_ok_r) || (run_db_now && !half_ok_r) || rbank_bad);
     // ---------------- resource table (S_PREP hold) ----------------
@@ -1335,54 +1455,54 @@ module NPU (
         case (job_r)
             C_LOAD_A: begin
                 j_ex[RS_LDR] = 1'b1;
-                if (rs2_i[1]) begin                  // the EW table
-                    j_wr[RS_TS + rs2_i[4]] = 1'b1;
+                if (c_rs2[1]) begin                  // the EW table
+                    j_wr[RS_TS + c_rs2[4]] = 1'b1;
                     j_wr[RS_LUT]           = 1'b1;
                 end
                 else begin
-                    if (!rs2_i[5]) j_wr[RS_A] = 1'b1;   // rs2[5]: other words than the jobs beside
-                    j_wr[RS_RB + rs2_i[3]] = 1'b1;
+                    if (!c_rs2[5]) j_wr[RS_A] = 1'b1;   // rs2[5]: other words than the jobs beside
+                    j_wr[RS_RB + c_rs2[3]] = 1'b1;
                     if (m_big) j_wr[RS_RB + 1] = 1'b1;
                 end
             end
             C_LOAD_B: begin
                 j_ex[RS_LDR]                     = 1'b1;
-                j_wr[RS_BB + rs2_i[3]]           = 1'b1;
-                j_wr[RS_CT + {rs2_i[4], rs2_i[3]}] = 1'b1;
+                j_wr[RS_BB + c_rs2[3]]           = 1'b1;
+                j_wr[RS_CT + {c_rs2[4], c_rs2[3]}] = 1'b1;
             end
             C_LOAD_Q: begin
                 j_ex[RS_LDR]           = 1'b1;
-                j_wr[RS_QH + rs2_i[3]] = 1'b1;
+                j_wr[RS_QH + c_rs2[3]] = 1'b1;
             end
             C_RUN: begin
                 j_ex[RS_CORE]          = 1'b1;
                 j_rd[RS_A]             = 1'b1;
-                j_rd[RS_BB + rs2_i[3]] = 1'b1;
-                if (run_db_now) j_wr[RS_CH + rs2_i[5]] = 1'b1;
+                j_rd[RS_BB + c_rs2[3]] = 1'b1;
+                if (run_db_now) j_wr[RS_CH + c_rs2[5]] = 1'b1;
                 else            j_wr[RS_CH +: 2]       = 2'b11;
-                if (rs2_i[10]) begin                 // C rows to A: the A writer
+                if (c_rs2[10]) begin                 // C rows to A: the A writer
                     j_ex[RS_TOA] = 1'b1;
                     j_wr[RS_A]   = 1'b1;
                 end
-                if (rs2_i[2]) begin                  // its drain reads Q, CT, R
-                    j_rd[RS_QH + rs2_i[5]]             = 1'b1;
-                    j_rd[RS_CT + {rs2_i[6], rs2_i[3]}] = 1'b1;
-                    j_rd[RS_RB + rs2_i[8]]             = 1'b1;
+                if (c_rs2[2]) begin                  // its drain reads Q, CT, R
+                    j_rd[RS_QH + c_rs2[5]]             = 1'b1;
+                    j_rd[RS_CT + {c_rs2[6], c_rs2[3]}] = 1'b1;
+                    j_rd[RS_RB + c_rs2[8]]             = 1'b1;
                     if (m_big) j_rd[RS_RB + 1]         = 1'b1;
-                    if (!run_db_now && !rs2_i[10]) j_ex[RS_WR] = 1'b1;   // behind: taken at the hand-over
+                    if (!run_db_now && !c_rs2[10]) j_ex[RS_WR] = 1'b1;   // behind: taken at the hand-over
                 end
             end
             C_EW_RUN: begin
                 j_ex[RS_EWC] = 1'b1;
-                if (!rs2_i[2]) begin                 // not beside: all of A
+                if (!c_rs2[2]) begin                 // not beside: all of A
                     j_rd[RS_A] = 1'b1;
-                    if (rs2_i[3]) j_wr[RS_A] = 1'b1;
+                    if (c_rs2[3]) j_wr[RS_A] = 1'b1;
                 end
                 if (ew_mode_r == 3'd0) j_rd[RS_LUT] = 1'b1;
-                else                   j_rd[RS_TS + rs2_i[5]] = 1'b1;
-                if (!rs2_i[3]) j_ex[RS_WR2] = 1'b1;   // its own row writer (u_ow2)
+                else                   j_rd[RS_TS + c_rs2[5]] = 1'b1;
+                if (!c_rs2[3]) j_ex[RS_WR2] = 1'b1;   // its own row writer (u_ow2)
                 else           j_ex[RS_TOA] = 1'b1;   // the A writer
-                if (rs2_i[3] && rs2_i[7]) j_wr[RS_RB + rs2_i[8]] = 1'b1;   // row terms
+                if (c_rs2[3] && c_rs2[7]) j_wr[RS_RB + c_rs2[8]] = 1'b1;   // row terms
             end
             default: ;
         endcase
@@ -1422,7 +1542,7 @@ module NPU (
     wire finish_job   = (state_cs == S_WAIT) && wait_ok;
     wire finish_async = (state_cs == S_EXEC) && async_job_r;
     wire finish_sync  = (state_cs == S_PREP) && !prep_hold && !prep_bad && is_sync;
-    wire command_done = finish_quick || finish_bad || finish_cache || finish_job || finish_async ||
+    assign command_done = finish_quick || finish_bad || finish_cache || finish_job || finish_async ||
                         finish_sync;
 
     always @(posedge clk or negedge rst_n) begin
@@ -1560,7 +1680,7 @@ module NPU (
 
             if (cmd_job) begin
                 job_r      <= f7;
-                job_addr_r <= rs1_i;
+                job_addr_r <= c_rs1;
                 rd_seen_r   <= 1'b0;
                 core_seen_r <= 1'b0;
                 ow_seen_r   <= 1'b0;
@@ -1572,50 +1692,50 @@ module NPU (
 
             if (state_cs == S_PREP) begin
                 job_coh_r     <= ((job_r == C_CLEAN) || (job_r == C_FLUSH)) ? 1'b1 :
-                                 (job_r == C_EW_RUN && rs2_i[3]) ? 1'b0 : rs2_i[0];
+                                 (job_r == C_EW_RUN && c_rs2[3]) ? 1'b0 : c_rs2[0];
                 ld_mode_r     <= j_mode;
                 rd_rows_r     <= j_rows;
                 rd_rows_pad_r <= j_rows_pad;
                 rd_len_r      <= j_len;
                 rd_groups_r   <= j_groups;
                 rd_stride_r   <= j_stride;
-                coh_bytes_r   <= rs2_i;               // CACHE_*: the byte count
-                core_init_r   <= rs2_i[1];
-                core_drain_r  <= rs2_i[2];
+                coh_bytes_r   <= c_rs2;               // CACHE_*: the byte count
+                core_init_r   <= c_rs2[1];
+                core_drain_r  <= c_rs2[2];
                 // async: LOAD_B (either layout: the loader only writes CT);
                 // LOAD_A to A or to the table (a lane table set, rs2[4])
-                async_job_r   <= ((job_r == C_LOAD_B) && rs2_i[2]) ||
-                                 ((job_r == C_LOAD_A) && rs2_i[2]) ||
-                                 ((job_r == C_EW_RUN) && rs2_i[6]) ||  // EW in the background
-                                 ((job_r == C_RUN) && rs2_i[9] && run_db_now && !rs2_i[7]) ||
-                                 ((job_r == C_RUN) && rs2_i[9] && !rs2_i[2]);   // a K tile without a drain
-                run_bank_r    <= rs2_i[3];
+                async_job_r   <= ((job_r == C_LOAD_B) && c_rs2[2]) ||
+                                 ((job_r == C_LOAD_A) && c_rs2[2]) ||
+                                 ((job_r == C_EW_RUN) && c_rs2[6]) ||  // EW in the background
+                                 ((job_r == C_RUN) && c_rs2[9] && run_db_now && !c_rs2[7]) ||
+                                 ((job_r == C_RUN) && c_rs2[9] && !c_rs2[2]);   // a K tile without a drain
+                run_bank_r    <= c_rs2[3];
                 run_db_r      <= run_db_now;
-                run_wait_r    <= rs2_i[7];
-                run_rbank_r   <= rs2_i[8];
-                run_toa_r     <= rs2_i[10];
-                run_abase_r   <= rs2_i[28:16];
-                run_half_r    <= rs2_i[5];
-                run_cthi_r    <= rs2_i[6];
+                run_wait_r    <= c_rs2[7];
+                run_rbank_r   <= c_rs2[8];
+                run_toa_r     <= c_rs2[10];
+                run_abase_r   <= c_rs2[28:16];
+                run_half_r    <= c_rs2[5];
+                run_cthi_r    <= c_rs2[6];
             end
 
             // the A write target: only a LOAD_A that goes on sets it (an async
             // LOAD_A writes with it while the next jobs pass S_PREP)
             if (state_cs == S_PREP && !prep_hold && job_r == C_LOAD_A) begin
-                a_base_r <= rs2_i[28:16];
-                ld_tab_r <= rs2_i[1];
+                a_base_r <= c_rs2[28:16];
+                ld_tab_r <= c_rs2[1];
             end
             // EW output to A: from the EW_RUN that goes on to its end (an
             // async load may still write A while a job is held in S_PREP)
             if (state_cs == S_PREP && !prep_hold && !prep_bad && job_r == C_EW_RUN) begin
-                ew_toa_r     <= rs2_i[3];
-                ew_toa_job_r <= rs2_i[3];
-                ew_rt_r      <= rs2_i[3] && rs2_i[7];
-                ew_rtb_r     <= rs2_i[8];
-                ew_rs_r      <= rs2_i[3] && rs2_i[9];
-                ew_frs_r     <= rs2_i[10];
-                ew_thr_r     <= rs2_i[4];
-                ew_tset_r    <= rs2_i[5];
+                ew_toa_r     <= c_rs2[3];
+                ew_toa_job_r <= c_rs2[3];
+                ew_rt_r      <= c_rs2[3] && c_rs2[7];
+                ew_rtb_r     <= c_rs2[8];
+                ew_rs_r      <= c_rs2[3] && c_rs2[9];
+                ew_frs_r     <= c_rs2[10];
+                ew_thr_r     <= c_rs2[4];
+                ew_tset_r    <= c_rs2[5];
             end
             if (ew_done) begin                  // its output is all written (FIFO empty)
                 ew_toa_r <= 1'b0;
@@ -1634,12 +1754,12 @@ module NPU (
                 if (is_load) begin
                     rd_start_r <= 1'b1;
                     if (job_r == C_LOAD_B) begin
-                        ld_bank_r <= rs2_i[3];
-                        ld_cthi_r <= rs2_i[4];
+                        ld_bank_r <= c_rs2[3];
+                        ld_cthi_r <= c_rs2[4];
                     end
-                    if (job_r == C_LOAD_Q) ld_qhalf_r <= rs2_i[3];
-                    if (job_r == C_LOAD_A && !rs2_i[1]) ld_rbank_r <= rs2_i[3];
-                    if (job_r == C_LOAD_A && rs2_i[1])  ld_tset_r  <= rs2_i[4];
+                    if (job_r == C_LOAD_Q) ld_qhalf_r <= c_rs2[3];
+                    if (job_r == C_LOAD_A && !c_rs2[1]) ld_rbank_r <= c_rs2[3];
+                    if (job_r == C_LOAD_A && c_rs2[1])  ld_tset_r  <= c_rs2[4];
                     if (async_job_r) begin
                         async_busy_r <= 1'b1;
                         async_rd_r   <= 1'b0;
@@ -1840,7 +1960,7 @@ module NPU (
     assign pc_inc[14] = M_AXI_WVALID && M_AXI_WREADY;
     assign pc_inc[15] = M_AXI_ARVALID && M_AXI_ARREADY;
 
-    wire        pc_clear = cmd_perf && rs2_i[0];
+    wire        pc_clear = cmd_perf && c_rs2[0];
     reg  [31:0] pc_r [0:15];
 
     genvar gi;
@@ -1870,30 +1990,48 @@ module NPU (
         else if (finish_sync)
             result = (async_err_r || bg_err_r || ewbg_err_r) ? NPU_BUS : 32'd0;
         else if (cmd_comp)
-            result = rs1_i + rs2_i + funct7_i;
+            result = c_rs1 + c_rs2 + c_f7w;
         else if (cmd_shape)
             result = sh_ok ? 32'd0 : NPU_ERR;
         else if (cmd_ewshape)
             result = ew_sh_ok ? 32'd0 : NPU_ERR;
         else if (cmd_perf)
-            result = pc_r[rs1_i[3:0]];
+            result = pc_r[c_rs1[3:0]];
         else if (cmd_status)                    // background work, at once
             result = {28'd0, rbg_r, ewbg_r, bg_r, async_busy_r};
         else
             result = 32'd0;
     end
 
+    // the CPU's command is done: pushed into the queue, or its direct run;
+    // SYNC / QDRAIN return the kept error of a queued command first (QDRAIN
+    // clears it)
+    wire c_drain = (c_f3_r == 3'd1) && (c_f7_r == C_SYNC || c_f7_r == C_QDRAIN);
+    wire res_err = (result == NPU_ERR) || (result == NPU_BUS);
+    wire cpu_done = q_push || (command_done && !c_q_r);
+
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n)
+            q_err_r <= 32'd0;
+        else if (command_done && c_q_r && res_err && q_err_r == 32'd0)
+            q_err_r <= result;
+        else if (command_done && !c_q_r && c_drain && c_f7_r == C_QDRAIN)
+            q_err_r <= 32'd0;
+    end
+
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n)
             NPU_done <= 1'b0;
         else
-            NPU_done <= command_done;
+            NPU_done <= cpu_done;
     end
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n)
             NPU_out <= 32'd0;
-        else if (command_done)
-            NPU_out <= result;
+        else if (q_push)
+            NPU_out <= 32'd0;
+        else if (command_done && !c_q_r)
+            NPU_out <= (c_drain && q_err_r != 32'd0) ? q_err_r : result;
     end
 endmodule

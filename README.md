@@ -204,3 +204,46 @@ LayerNorm 的輸出 y 寫回 DDR 後，下一個 FC（Q/K/V 或 FFN Up）又用 
 
 **修改的檔案**
 `Platform/sw/project/layer_norm_npu.cc`、`Platform/sw/project/npu_final.cc/.h`、`Platform/sw/project/fc_npu.cc`
+
+### 優化：NPU 命令佇列，並略過重複的設定命令
+
+**問題**
+新的 OP_PROFILE 顯示，各個大 op 裡 NPU 閒置的時間合計約 1.37 M cycles，約佔每筆推論的 10%。這段時間 NPU 在等 CPU：CPU 每次都要等 job 做完，才開始執行 driver 程式碼、算出下一組命令，平均每個命令讓 NPU 空等約 100 cycles（CFU 指令本身只要 3–4 cycles）。另外，命令 trace 顯示有 36% 的命令是參數和上一次完全相同的設定命令。
+
+**修改內容**
+`npu_final.h/.cc`：NPU_CMD 會記住每種設定命令（SET_SHAPE … SET_EWY）上一次的參數和回傳值，參數相同就不送，直接回傳記下的結果。這樣做是安全的，原因有兩個：
+- 這些暫存器只會被設定命令和 reset 寫入（`NPU.v`「Settings」）。
+- 回傳的錯誤碼只由參數決定；shape 不合法時，後面的 job 一樣會回報 NPU_ERR。
+
+`-DNPU_CFG_SKIP=0` 可關閉。
+
+`NPU.v`：新增 16 筆的命令佇列（funct3 = 3）。設定命令、不帶 coherence 的 LOAD_A / B / Q / RUN，以及不做 coherence 的 EW_RUN 會排進佇列，CPU 下一個 cycle 就能繼續執行；佇列滿時 CPU 才會等。
+- 其他命令會等佇列清空才直接執行：CLEAN、FLUSH、帶 coherence 的 job，以及 PERF / STATUS / SYNC。D-cache 一致性埠只在 CPU 停在 NPU 指令上時才能運作（`dcache_coh_port.v`），所以這類命令不能讓 CPU 先跑走。
+- 錯誤處理：佇列裡的第一個錯誤會被記下來，之後排隊的命令全部丟棄。SYNC 會回報這個錯誤但不清除，新增的 QDRAIN（0x19）回報並清除。
+- 介面：funct3 = 2 維持原本的行為；CFU 和 AXI 的 port 都沒有改。直接命令改經過命令暫存器，比原本晚 1 個 cycle 開始。
+
+driver 端新增 `QBegin` / `QEnd`，在 GemmBatch（沒有 pump 時）、GemmKSplit 和 LayerNorm 的 RunProg 內開啟佇列：
+- 這些區段裡 CPU 不讀寫 NPU 的資料，cache 維護都在區段開始前完成。
+- 失敗時讓 A / B 的重用紀錄失效，改走原本的 CPU fallback。
+- LayerNorm 在第一次寫 y 之前會 drain 一次，保留「寫 y 之前出錯就改走 CPU」的語意。
+
+`-DNPU_QUEUE=0` 可關閉。
+
+**正確性**
+- RTL：`tb_npu`、`tb_npu_fc`、`tb_npu_ew` 全部通過（`tb_npu` 的 PERF 計分板改成考慮多出的 1 個 cycle）。
+- 真實 trace 重放：把 3 組 driver 錄下的命令 trace（FFN Down 的兩種排程、LayerNorm 輸出留在 A）全部改用 funct3 = 3，在 RTL 上重放、比對整個 8 MiB 記憶體：
+  - 無停頓、20%、30%、40% AXI 停頓，以及命令之間加入 CPU 時間的情況下，都是 0 byte 不同。
+  - 佇列實際會被塞滿到 16 筆，所以佇列滿時讓 CPU 等待的路徑也有測到。
+  - 錯誤注入：不合法的 shape 會由 SYNC 和 QDRAIN 回報 NPU_ERR，之後排隊的 LOAD_A 被丟棄、沒有任何讀取；再呼叫一次 QDRAIN 則回 0。
+- host 模型：
+  - 加入佇列語意後，5 筆公開測資的輸出和修改前逐 byte 相同，90 筆隨機輸入也和 TFLM 參考實作逐 byte 相同，關閉佇列時也一樣。
+  - NPU 命令數從 44,499 降到 28,382，其中 85% 走佇列。
+- 上板：5 筆公開測資全部 PASS。
+
+**效果**
+RTL 模擬中，命令之間加入 100 cycles 的 CPU 時間後，佇列幾乎能把這段時間全部蓋掉：FFN Down 的 trace 從 1,122k 降到 1,097k cycles，沒有 CPU 時間時是 1,096k。
+
+上板 5 筆總時間從 1052 ms 降到 1043 ms（68.38 M → 67.84 M cycles），每筆約省 107k cycles，比 profile 量到的閒置時間少很多。剩下的閒置主要不在這三個區段裡，要再用 OP_PROFILE 確認。
+
+**修改的檔案**
+`Platform/hw/srcs/NPU.v`、`Platform/hw/srcs/README.md`、`Platform/hw/sim/tb_npu.v`、`Platform/hw/sim/host_npu/npu_model.cc`、`Platform/hw/sim/host_npu/host_ln.cc`、`Platform/sw/project/npu_final.h/.cc`、`Platform/sw/project/layer_norm_npu.cc`

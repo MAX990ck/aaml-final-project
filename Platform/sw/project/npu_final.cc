@@ -137,6 +137,7 @@ bool GemmKSplit(const GemmJob& j) {
   if (j.coh_a) CacheClean(j.a, (uint32_t)(j.M * j.K));
   if (j.coh_b) CacheClean(j.b, (uint32_t)(j.N * j.K));
   if (j.coh_c) CacheFlush(j.c, (uint32_t)((j.M - 1) * j.ldc + j.N));
+  QBegin();                                      // queued up to the QEnd below
 
   struct Step { int n, k, chunk; };              // N group, position in it, K chunk
   auto next = [&](Step s) -> Step {
@@ -205,8 +206,10 @@ bool GemmKSplit(const GemmJob& j) {
     bank ^= 1;
     s = s1;
   }
+  r |= QEnd();
   if (r != 0) {
     (void)Sync();                                // nothing left in the background
+    g_bload.valid = false;
     return false;
   }
   return true;
@@ -271,6 +274,16 @@ bool GemmBatch(const GemmJob* js, int nj) {
     }
   }
 
+  // queued from here (no pump: it reads STATUS); every exit waits for them.
+  // A failure found only then: nothing in A or B is kept for the next GEMM
+  if (g_pump == nullptr) QBegin();
+  auto fail = [&]() -> bool {
+    (void)QEnd();
+    g_aload.valid = false;
+    g_bload.valid = false;
+    return false;
+  };
+
   // quantization (per tensor) and zero-point terms, once for all jobs
   uint32_t qflags = NPU_Q_UNIFORM | (zp ? NPU_Q_ZP : 0u) | (j.bias ? NPU_Q_BIAS : 0u);
   uint32_t act = ((uint32_t)(j.act_max & 0xff) << 16) | ((uint32_t)(j.act_min & 0xff) << 8) |
@@ -280,7 +293,7 @@ bool GemmBatch(const GemmJob* js, int nj) {
   r |= NPU_CMD(NPU_SET_MULT, (uint32_t)j.mult, (uint32_t)j.shift);
   r |= NPU_CMD(NPU_SET_ZP, (uint32_t)j.oa, (uint32_t)j.ob);
   r |= NPU_CMD(NPU_SET_KCONST, (uint32_t)(j.K * j.oa * j.ob), 0u);
-  if (r != 0) return false;
+  if (r != 0) return fail();
 
   // Tiles g = 0 .. G - 1 in order (job, M chunk, N tile). With one M chunk a
   // job's whole A is loaded before its first RUN writes C
@@ -413,11 +426,12 @@ bool GemmBatch(const GemmJob* js, int nj) {
                      NPU_RUN_CT(ct_of(g)) | NPU_RUN_RBANK(rbank) |
                      (behind ? NPU_RUN_BEHIND | (more ? (g_pump ? NPU_RUN_BG : 0u) : NPU_RUN_WAIT)
                              : 0u));
-    if (r != 0) return false;
+    if (r != 0) return fail();
     bank ^= 1;
     if (g_pump) g_pump();
     t = tn;
   }
+  if (QEnd() != 0) return fail();
   return true;
 }
 
@@ -428,6 +442,9 @@ ALoaded g_aload = {false, -1, nullptr, 0, 0, 0, 0};
 BLoaded g_bload = {false, nullptr, 0, 0, 0, false, 0, 0, 0, 0};
 int g_bprefetch = 0;
 int g_areuse = 0;
+CfgLast g_cfg[NPU_SET_EWY + 1] = {};
+uint32_t g_cfg_skips = 0;
+bool g_q = false;
 
 uint32_t Status(void) { return NPU_CMD(NPU_STATUS, 0u, 0u); }
 

@@ -278,7 +278,37 @@ void npu_model_trace(const char* kind, int on) {
   }
 }
 
+// The command queue (NPU.v "Command queue"): a queued command runs at once
+// here (the CPU runs nothing beside it); its first error is kept, the queued
+// commands after it are dropped, SYNC / QDRAIN return the error first
+// (QDRAIN clears it).
+static uint32_t g_qerr = 0;
+static unsigned g_queued = 0;
+unsigned npu_model_queued(void) { return g_queued; }
+static bool Queueable(uint32_t f7, CfuWord rs2) {
+  if (f7 <= 0x08) return true;
+  if (f7 >= 0x10 && f7 <= 0x13) return (rs2 & 1u) == 0;
+  if (f7 == 0x16) return (rs2 & 1u) == 0 || (rs2 & 8u) != 0;
+  return false;
+}
+
 uint32_t software_cfu_raw(uint32_t funct3, uint32_t funct7, CfuWord rs1, CfuWord rs2) {
+  if (funct3 == 3 && Queueable(funct7, rs2)) {
+    ++g_queued;
+    if (g_qerr != 0) return 0;
+    const uint32_t r = Npu(funct7, rs1, rs2);
+    if (r == 0xfffffffdu || r == 0xfffffffeu) g_qerr = r;
+    return 0;
+  }
+  if (funct3 == 3) funct3 = 1;                  // runs directly
+  if (funct3 == 1 && (funct7 == 0x17 || funct7 == 0x19)) {
+    uint32_t r = funct7 == 0x17 ? Npu(funct7, rs1, rs2) : 0u;
+    if (g_qerr != 0) {
+      r = g_qerr;
+      if (funct7 == 0x19) g_qerr = 0;           // SYNC leaves it
+    }
+    return r;
+  }
   if (funct3 == 1) return Npu(funct7, rs1, rs2);
   if (funct3 == 0) return (uint32_t)rs1 + (uint32_t)rs2 + funct7;
   return 0;

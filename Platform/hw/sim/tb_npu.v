@@ -94,17 +94,23 @@ module tb_npu;
 
   // ---------------- PERF scoreboard: what the counters must show ----------------
   // job cycles: edges after the accept edge up to the finish edge (NPU_done
-  // rises after it); AXI beats and bursts as the memory sees them
+  // rises after it); a direct command is accepted one edge after NPU_start
+  // (it goes through the command register, NPU.v "Command queue"); AXI
+  // beats and bursts as the memory sees them
   integer sb_cmds = 0, sb_jobs = 0, sb_busy = 0, sb_rbeat = 0, sb_wbeat = 0, sb_ar = 0;
-  reg     sb_inflight = 0;
+  reg     sb_inflight = 0, sb_taken = 0;
   always @(posedge clk) begin
     if (sb_inflight && !npu_done) sb_busy = sb_busy + 1;
     if (npu_done) sb_inflight = 0;
+    if (sb_taken) begin
+      sb_inflight = 1;
+      sb_taken = 0;
+    end
     if (npu_start && rst_n) begin
       sb_cmds = sb_cmds + 1;
       if (funct3 == 3'd1 && (funct7[6:0] >= 7'h10 && funct7[6:0] <= 7'h16)) begin
         sb_jobs = sb_jobs + 1;
-        sb_inflight = 1;
+        sb_taken = 1;
       end
     end
     if (RVALID && RREADY) sb_rbeat = sb_rbeat + 1;
