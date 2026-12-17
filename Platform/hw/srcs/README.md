@@ -81,6 +81,7 @@ funct3 = 0 是 COMP（回傳 rs1 + rs2 + funct7）。
 - 其他指令（funct3 = 3 送出的也一樣）會等佇列清空才執行，並照常回傳結果。
 - 需要 D-cache 的工作（CLEAN、FLUSH、帶 [0] 的工作）一定直接執行，因為一致性埠只在 CPU 停在 NPU 指令上時運作（`dcache_coh_port.v`）。
 - 佇列裡第一個錯誤會被記下來，之後排隊的指令全部丟棄。SYNC 會回報這個錯誤但不清除，QDRAIN 回報並清除。
+- 排隊的 SET_SHAPE / SET_EWSHAPE 參數不合法時，不直接記成錯誤：它會讓下一個 job 在 S_PREP 被拒絕（NPU_ERR），記下的是那個 job 的錯誤。這樣錯誤暫存器不必經過 shape 檢查的乘法和比較（原本是 65 MHz 下最差的路徑）。
 - funct3 = 2 維持原本「立即完成、回傳 0」的行為（`cfu.cc` 的 AXI write）。
 - 直接指令經過指令暫存器，比原本晚 1 個 cycle 開始。
 

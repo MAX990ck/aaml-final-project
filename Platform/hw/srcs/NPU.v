@@ -409,13 +409,13 @@ module NPU (
     reg  [6:0]  c_f7_r;
     reg  [2:0]  c_f3_r;
     reg  [31:0] c_rs1_r, c_rs2_r;
-    reg  [31:0] q_err_r;
+    reg  [1:0]  q_err_r;                        // first error of a queued command: 1 NPU_ERR, 2 NPU_BUS
     wire        command_done;                   // the FSM's completion (below)
 
     wire        cpu_req  = NPU_start || cpu_pend_r;
     wire        q_push   = cpu_req && cpu_qable && !q_full;
     wire        c_ld_q   = !c_busy_r && !q_empty;
-    wire        q_drop   = c_ld_q && (q_err_r != 32'd0);
+    wire        q_drop   = c_ld_q && (q_err_r != 2'd0);
     wire        c_ld_cpu = !c_busy_r && q_empty && cpu_req && !cpu_qable;
 
     always @(posedge clk) begin
@@ -1979,14 +1979,15 @@ module NPU (
     // ==================================================================
     // finish_* / command_done: declared with the top FSM
 
+    wire job_bus = bus_err_r || async_err_r || bg_err_r || ewbg_err_r || (rd_done && rd_error) ||
+                   (ow_done && ow_error) || (ow2_done && ow2_error && !ewbg_r);
+
     reg [31:0] result;
     always @(*) begin
         if (finish_bad)
             result = NPU_ERR;
         else if (finish_job)
-            result = (bus_err_r || async_err_r || bg_err_r || ewbg_err_r || (rd_done && rd_error) ||
-                      (ow_done && ow_error) || (ow2_done && ow2_error && !ewbg_r)) ?
-                     NPU_BUS : 32'd0;
+            result = job_bus ? NPU_BUS : 32'd0;
         else if (finish_sync)
             result = (async_err_r || bg_err_r || ewbg_err_r) ? NPU_BUS : 32'd0;
         else if (cmd_comp)
@@ -2005,18 +2006,23 @@ module NPU (
 
     // the CPU's command is done: pushed into the queue, or its direct run;
     // SYNC / QDRAIN return the kept error of a queued command first (QDRAIN
-    // clears it)
+    // clears it). The error of a queued job: refused in S_PREP (NPU_ERR) or
+    // a bus error. A queued SET_SHAPE / SET_EWSHAPE with a bad shape is not
+    // kept here (off the shape check's long path): it clears shape_ok_r /
+    // ew_ok_r, so the next job is refused and that error is kept.
     wire c_drain = (c_f3_r == 3'd1) && (c_f7_r == C_SYNC || c_f7_r == C_QDRAIN);
-    wire res_err = (result == NPU_ERR) || (result == NPU_BUS);
     wire cpu_done = q_push || (command_done && !c_q_r);
+    wire [31:0] q_err_word = q_err_r[0] ? NPU_ERR : NPU_BUS;
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n)
-            q_err_r <= 32'd0;
-        else if (command_done && c_q_r && res_err && q_err_r == 32'd0)
-            q_err_r <= result;
+            q_err_r <= 2'd0;
+        else if (c_q_r && q_err_r == 2'd0 && finish_bad)
+            q_err_r <= 2'd1;
+        else if (c_q_r && q_err_r == 2'd0 && finish_job && job_bus)
+            q_err_r <= 2'd2;
         else if (command_done && !c_q_r && c_drain && c_f7_r == C_QDRAIN)
-            q_err_r <= 32'd0;
+            q_err_r <= 2'd0;
     end
 
     always @(posedge clk or negedge rst_n) begin
@@ -2032,6 +2038,6 @@ module NPU (
         else if (q_push)
             NPU_out <= 32'd0;
         else if (command_done && !c_q_r)
-            NPU_out <= (c_drain && q_err_r != 32'd0) ? q_err_r : result;
+            NPU_out <= (c_drain && q_err_r != 2'd0) ? q_err_word : result;
     end
 endmodule

@@ -219,13 +219,14 @@ LayerNorm 的輸出 y 寫回 DDR 後，下一個 FC（Q/K/V 或 FFN Up）又用 
 
 `NPU.v`：新增 16 筆的命令佇列（funct3 = 3）。設定命令、不帶 coherence 的 LOAD_A / B / Q / RUN，以及不做 coherence 的 EW_RUN 會排進佇列，CPU 下一個 cycle 就能繼續執行；佇列滿時 CPU 才會等。
 - 其他命令會等佇列清空才直接執行：CLEAN、FLUSH、帶 coherence 的 job，以及 PERF / STATUS / SYNC。D-cache 一致性埠只在 CPU 停在 NPU 指令上時才能運作（`dcache_coh_port.v`），所以這類命令不能讓 CPU 先跑走。
-- 錯誤處理：佇列裡的第一個錯誤會被記下來，之後排隊的命令全部丟棄。SYNC 會回報這個錯誤但不清除，新增的 QDRAIN（0x19）回報並清除。
+- 錯誤處理：佇列裡的第一個錯誤會被記下來，之後排隊的命令全部丟棄。SYNC 會回報這個錯誤但不清除，新增的 QDRAIN（0x19）回報並清除。排隊的 shape 命令不合法時，由下一個 job 回報 NPU_ERR。
 - 介面：funct3 = 2 維持原本的行為；CFU 和 AXI 的 port 都沒有改。直接命令改經過命令暫存器，比原本晚 1 個 cycle 開始。
 
 driver 端新增 `QBegin` / `QEnd`，在 GemmBatch（沒有 pump 時）、GemmKSplit 和 LayerNorm 的 RunProg 內開啟佇列：
 - 這些區段裡 CPU 不讀寫 NPU 的資料，cache 維護都在區段開始前完成。
 - 失敗時讓 A / B 的重用紀錄失效，改走原本的 CPU fallback。
 - LayerNorm 在第一次寫 y 之前會 drain 一次，保留「寫 y 之前出錯就改走 CPU」的語意。
+- 佇列出錯時（`JobsFailed`），driver 會先等背景 job 做完，並清掉設定命令的紀錄（NPU 裡的設定可能已和紀錄不同）。LayerNorm 輸出留在 A 時，背景 COPY 的錯誤會讓下一個 FC 改走 CPU，不會被其他 job 的 SYNC 吃掉。
 
 `-DNPU_QUEUE=0` 可關閉。
 
@@ -235,10 +236,11 @@ driver 端新增 `QBegin` / `QEnd`，在 GemmBatch（沒有 pump 時）、GemmKS
   - 無停頓、20%、30%、40% AXI 停頓，以及命令之間加入 CPU 時間的情況下，都是 0 byte 不同。
   - 佇列實際會被塞滿到 16 筆，所以佇列滿時讓 CPU 等待的路徑也有測到。
   - 錯誤注入：不合法的 shape 會由 SYNC 和 QDRAIN 回報 NPU_ERR，之後排隊的 LOAD_A 被丟棄、沒有任何讀取；再呼叫一次 QDRAIN 則回 0。
+- 錯誤恢復（host 模型，`host_qerr.cc`）：讓同一個 GEMM 在第 1 到第 40 個排隊命令分別失敗，接著重跑一次；40 種情況重跑的輸出都和參考相同。
 - host 模型：
   - 加入佇列語意後，5 筆公開測資的輸出和修改前逐 byte 相同，90 筆隨機輸入也和 TFLM 參考實作逐 byte 相同，關閉佇列時也一樣。
   - NPU 命令數從 44,499 降到 28,382，其中 85% 走佇列。
-- 上板：5 筆公開測資全部 PASS。
+- 上板：5 筆公開測資全部 PASS，post-route WNS +0.090 ns。最差的路徑是 SET_SHAPE 的合法性檢查 → 32-bit 回傳值 → 佇列錯誤暫存器，後續已改成 2-bit 錯誤碼並繞開這條路徑（需重新 implementation 確認）。
 
 **效果**
 RTL 模擬中，命令之間加入 100 cycles 的 CPU 時間後，佇列幾乎能把這段時間全部蓋掉：FFN Down 的 trace 從 1,122k 降到 1,097k cycles，沒有 CPU 時間時是 1,096k。
