@@ -285,6 +285,8 @@ void npu_model_trace(const char* kind, int on) {
 static uint32_t g_qerr = 0;
 static unsigned g_queued = 0;
 unsigned npu_model_queued(void) { return g_queued; }
+static unsigned g_qfail = 0;                    // test hook: the n-th queued command fails (bus error)
+void npu_model_fail_queued(unsigned n) { g_qfail = n; }
 static bool Queueable(uint32_t f7, CfuWord rs2) {
   if (f7 <= 0x08) return true;
   if (f7 >= 0x10 && f7 <= 0x13) return (rs2 & 1u) == 0;
@@ -296,6 +298,10 @@ uint32_t software_cfu_raw(uint32_t funct3, uint32_t funct7, CfuWord rs1, CfuWord
   if (funct3 == 3 && Queueable(funct7, rs2)) {
     ++g_queued;
     if (g_qerr != 0) return 0;
+    if (g_qfail != 0 && --g_qfail == 0) {
+      g_qerr = 0xfffffffeu;
+      return 0;
+    }
     const uint32_t r = Npu(funct7, rs1, rs2);
     if (r == 0xfffffffdu || r == 0xfffffffeu) g_qerr = r;
     return 0;

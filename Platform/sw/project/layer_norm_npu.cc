@@ -832,6 +832,7 @@ bool KeepOut(const Plan& p, int8_t* y, int R) {
   uint32_t r = NPU_CMD(NPU_SET_ZP, 0u, 0u);
   r |= npu::EwRunToA(NPU_EWM_COPY, R, 16, 0, Step(npu::kEwFull, cb), 0, 0u, R * cb, 1,
                      NPU_EW_RTERM | NPU_EW_RTBANK(0));
+  if (r != 0) return false;                     // no background COPY that nothing waits for
   r |= npu::EwRun(NPU_EWM_COPY, R, C, 0, Step(npu::kEwFull, cb), 0, 0u, y, 0, NPU_EW_BG);
   if (r != 0) return false;
   npu::g_bgout = true;

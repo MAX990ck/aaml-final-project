@@ -200,7 +200,9 @@ inline void NoteCmd(uint32_t f7) {
 // The settings commands (SET_SHAPE .. SET_EWY) only write registers that
 // nothing else writes (NPU.v, "Settings"), and their result depends on
 // rs1 / rs2 alone: one sent again with the operands of the last one of its
-// kind is not sent (NPU_CFG_SKIP=0 sends every one). Reset clears g_cfg.
+// kind is not sent (NPU_CFG_SKIP=0 sends every one). g_cfg starts empty
+// (the NPU's reset comes with the CPU's); CfgForget after anything that may
+// leave the NPU's settings other than g_cfg says (a queue error: QEnd).
 #ifndef NPU_CFG_SKIP
 #define NPU_CFG_SKIP 1
 #endif
@@ -210,7 +212,12 @@ struct CfgLast {
   uint32_t res;
 };
 extern CfgLast g_cfg[NPU_SET_EWY + 1];
-extern uint32_t g_cfg_skips;   // settings commands not sent (diagnostics)
+extern uint32_t g_cfg_skips;   // settings commands not sent (host / OP_PROFILE only)
+#if defined(NPU_HOST_MODEL) || defined(OP_PROFILE)
+#define NPU_CFG_COUNT_() (++npu::g_cfg_skips)
+#else
+#define NPU_CFG_COUNT_() ((void)0)
+#endif
 inline void CfgForget(void) {
   for (int i = 0; i <= NPU_SET_EWY; ++i) g_cfg[i].valid = false;
 }
@@ -242,7 +249,7 @@ extern bool g_q;
       npu::CfgLast& npu_l_ = npu::g_cfg[(f7) <= NPU_SET_EWY ? (f7) : 0];      \
       if (npu_l_.valid && npu_l_.rs1 == npu_a_ && npu_l_.rs2 == npu_b_) {     \
         npu_r_ = npu_l_.res;                                                  \
-        ++npu::g_cfg_skips;                                                   \
+        NPU_CFG_COUNT_();                                                     \
       } else {                                                                \
         npu_r_ = NPU_ISSUE_(f7, npu_a_, npu_b_);                              \
         npu_l_.valid = true;                                                  \
@@ -266,13 +273,14 @@ extern bool g_q;
 #endif
 
 // Queue the commands from here (NPU_QUEUE); QEnd: wait for them, their
-// first error or 0.
+// first error or 0. On an error the queued commands after it did not run:
+// QEnd calls JobsFailed.
 inline void QBegin(void) { g_q = NPU_QUEUE != 0; }
-inline uint32_t QEnd(void) {
-  if (!g_q) return 0;
-  g_q = false;
-  return NPU_CMD(NPU_QDRAIN, 0u, 0u);
-}
+uint32_t QEnd(void);
+// After a failed NPU command: wait for the background work, forget the
+// settings sent and what A and B hold; a LayerNorm output still going out
+// is lost (g_bgout_err).
+void JobsFailed(void);
 
 inline uint32_t PerfRead(uint32_t i) { return NPU_CMD(NPU_PERF, i, 0); }
 inline void PerfClear() { (void)NPU_CMD(NPU_PERF, 0, 1); }

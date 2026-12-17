@@ -208,8 +208,7 @@ bool GemmKSplit(const GemmJob& j) {
   }
   r |= QEnd();
   if (r != 0) {
-    (void)Sync();                                // nothing left in the background
-    g_bload.valid = false;
+    JobsFailed();                                // nothing left in the background
     return false;
   }
   return true;
@@ -279,8 +278,7 @@ bool GemmBatch(const GemmJob* js, int nj) {
   if (g_pump == nullptr) QBegin();
   auto fail = [&]() -> bool {
     (void)QEnd();
-    g_aload.valid = false;
-    g_bload.valid = false;
+    JobsFailed();                       // no drain still writing C for the CPU's fallback
     return false;
   };
 
@@ -452,6 +450,25 @@ uint32_t Sync(void) { return NPU_CMD(NPU_SYNC, 0u, 0u); }
 
 bool g_bgout = false;
 bool g_bgout_err = false;
+
+void JobsFailed(void) {
+  (void)Sync();                         // nothing still runs in the background
+  CfgForget();
+  g_aload.valid = false;
+  g_bload.valid = false;
+  if (g_bgout) {                        // the error may have been its COPY's
+    g_bgout = false;
+    g_bgout_err = true;
+  }
+}
+
+uint32_t QEnd(void) {
+  if (!g_q) return 0;
+  g_q = false;
+  const uint32_t r = NPU_CMD(NPU_QDRAIN, 0u, 0u);
+  if (r != 0) JobsFailed();
+  return r;
+}
 
 void BgOutWait(void) {
   if (!g_bgout) return;
