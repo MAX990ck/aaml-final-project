@@ -229,6 +229,12 @@ inline void CfgForget(void) {
 // first error of a queued command is returned by SYNC (it stays) and by QEnd
 // (QDRAIN: then cleared), and the queued commands after it do not run. Only code that neither reads nor
 // writes the NPU's data from the CPU before QEnd sets g_q (QBegin).
+// NPU_GEMM_BG=0: GemmBatch's RUNs compute in the background (NPU_RUN_BG)
+// only with g_pump set.
+#ifndef NPU_GEMM_BG
+#define NPU_GEMM_BG 1
+#endif
+
 // NPU_QUEUE=0: every command runs directly.
 #ifndef NPU_QUEUE
 #define NPU_QUEUE 1

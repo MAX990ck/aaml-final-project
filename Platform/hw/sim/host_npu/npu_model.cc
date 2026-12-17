@@ -265,6 +265,22 @@ void npu_model_trace(const char* kind, int on) {
   while (k < 8 && kinds[k] != nullptr && strcmp(kinds[k], kind) != 0) ++k;
   if (k == 8) return;
   kinds[k] = kind;
+  // NPU_TRACE_ALL=<dir>: every call of every kind, to <dir>/<seq>_<kind>_<n>.tr
+  // (seq: the calls of all kinds in order)
+  if (const char* all = getenv("NPU_TRACE_ALL")) {
+    if (on) {
+      static int seq = 0;
+      char f[512];
+      ++calls[k];
+      snprintf(f, sizeof(f), "%s/%04d_%s_%d.tr", all, ++seq, kind, calls[k]);
+      if (g_trace) fclose(g_trace);
+      g_trace = fopen(f, "w");
+    } else if (g_trace) {
+      fclose(g_trace);
+      g_trace = nullptr;
+    }
+    return;
+  }
   const char* path = getenv("NPU_TRACE");
   char var[64];
   snprintf(var, sizeof(var), "NPU_TRACE_%s", kind);

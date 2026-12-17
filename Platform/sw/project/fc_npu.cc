@@ -174,7 +174,10 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
     const bool chunked = !fused && KSplitUp(node, &j);
     KSplitUpDone(node, false);
     if (alt == nullptr) KSplitDown(node, false, &j);
-    if (npu::Gemm(j)) {
+    NPU_TRACE_CALL("FC", 1);
+    const bool done = npu::Gemm(j);
+    NPU_TRACE_CALL("FC", 0);
+    if (done) {
       if (chunked) KSplitUpDone(node, true);
       if (fused) LayoutDone(node);
       return kTfLiteOk;

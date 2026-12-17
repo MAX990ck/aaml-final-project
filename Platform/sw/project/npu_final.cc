@@ -256,10 +256,19 @@ bool GemmBatch(const GemmJob* js, int nj) {
   if (behind) nt_max = nt_for(nb_db);
   if (nt_max < 1) return false;
 
-  // one-time coherence of the whole operands
+  // one job, one M chunk, from a tensor: its A may be in the buffer already
+  // (the same input as the FC before, nothing written to A since)
+  const int mtiles = CeilDiv(j.M, mt_max), ntiles = CeilDiv(j.N, nt_max);
+  const bool one = nj == 1 && mtiles == 1 && j.a_tensor >= 0;
+  const bool reuse = one && g_aload.valid && g_aload.tensor == j.a_tensor && g_aload.a == j.a &&
+                     g_aload.lda == j.lda && g_aload.M == j.M && g_aload.K == j.K &&
+                     g_aload.ob == j.ob;
+
+  // one-time coherence of the whole operands (A not read from memory when
+  // reused: no clean)
   for (int h = 0; h < nj; ++h) {
     const GemmJob& x = js[h];
-    if (x.coh_a) CacheClean(x.a, (uint32_t)((x.M - 1) * x.lda + x.K));
+    if (x.coh_a && !reuse) CacheClean(x.a, (uint32_t)((x.M - 1) * x.lda + x.K));
     if (x.coh_b) {
       const uint32_t b_span = x.b_kxn ? (uint32_t)((x.K - 1) * x.ldb + x.N)
                                       : (uint32_t)((x.N - 1) * x.ldb + x.K);
@@ -301,7 +310,6 @@ bool GemmBatch(const GemmJob* js, int nj) {
   // registers: the tile's own are set again before its RUN.
   // The tile walk uses counters only (no division: about 35 cycles each on
   // this CPU, and a tile used to need some 25 of them).
-  const int mtiles = CeilDiv(j.M, mt_max), ntiles = CeilDiv(j.N, nt_max);
   const int G = nj * mtiles * ntiles;
   struct Tile {
     int h, m0, n0, mi, ni;
@@ -357,12 +365,6 @@ bool GemmBatch(const GemmJob* js, int nj) {
   // chunk or job) runs while the drain behind reads the other bank's row
   // terms; a tile's drain reads the bank of its A
   int bank = bpre ? g_bload.bank : 0, rbank = 0, aloads = 0;
-  // one job, one M chunk, from a tensor: its A may be in the buffer already
-  // (the same input as the FC before, nothing written to A since)
-  const bool one = nj == 1 && mtiles == 1 && j.a_tensor >= 0;
-  const bool reuse = one && g_aload.valid && g_aload.tensor == j.a_tensor && g_aload.a == j.a &&
-                     g_aload.lda == j.lda && g_aload.M == j.M && g_aload.K == j.K &&
-                     g_aload.ob == j.ob;
   if (reuse) ++g_areuse;
   Tile t, tn;
   first(&t);
@@ -418,11 +420,14 @@ bool GemmBatch(const GemmJob* js, int nj) {
     }
     // behind: every tile hands its drain over; the last one also waits for
     // it (NPU_RUN_WAIT), so the call returns with all of C written while its
-    // own compute still overlapped the previous drain
+    // own compute still overlapped the previous drain. The others compute in
+    // the background (NPU_RUN_BG): the next tile's LOAD_Q (the other Q half)
+    // loads during the compute; what the RUN reads (A, its B bank) waits
+    // for it in the NPU's resource table
     r |= NPU_CMD(NPU_RUN, (uintptr_t)c_at(t),
                  NPU_RUN_INIT | NPU_RUN_DRAIN | NPU_BANK(bank) | NPU_RUN_HALF(g & 1) |
                      NPU_RUN_CT(ct_of(g)) | NPU_RUN_RBANK(rbank) |
-                     (behind ? NPU_RUN_BEHIND | (more ? (g_pump ? NPU_RUN_BG : 0u) : NPU_RUN_WAIT)
+                     (behind ? NPU_RUN_BEHIND | (more ? ((g_pump || NPU_GEMM_BG) ? NPU_RUN_BG : 0u) : NPU_RUN_WAIT)
                              : 0u));
     if (r != 0) return fail();
     bank ^= 1;

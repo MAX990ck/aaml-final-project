@@ -48,6 +48,35 @@
 #ifndef LN_FUSE_RSUM
 #define LN_FUSE_RSUM 1   // the residual ADD / SQD keep their row sums on the NPU
 #endif                   // (NPU_EW_RSUMS): the MEAN after reads them, not A
+#ifndef LN_RC
+#define LN_RC 0          // rows per chunk (0: as few equal chunks as fit)
+#endif
+// the steps (0 .. nst - 1) at which the next chunk's input loads: residual
+// (LN_RES3): the halves of a, then b (-1: the last step); otherwise the
+// halves of x. From step 1 on the chunk before is done (one EW at a time);
+// at step 0 only R1 is free (the last step reads R2), so b loads at >= 1.
+// The steps must differ (one load per step).
+#ifndef LN_AT_A0
+#define LN_AT_A0 0
+#endif
+#ifndef LN_AT_A1
+#define LN_AT_A1 2
+#endif
+#ifndef LN_AT_B
+#define LN_AT_B (-1)
+#endif
+#ifndef LN_AT_X0
+#define LN_AT_X0 1
+#endif
+#ifndef LN_AT_X1
+#define LN_AT_X1 3
+#endif
+#if defined(LN_KNOBS)    // host schedule search (hw/sim/host_npu): from the environment
+int ln_knob(const char* name, int dflt);
+#define LN_K(name) ln_knob(#name, name)
+#else
+#define LN_K(name) (name)
+#endif
 #ifndef LN_PREPLAN
 #define LN_PREPLAN 1     // RunPiped's calls made in Prepare (LnProg), Eval replays
 #endif                   // them; 0: RunPiped works them out at every Eval
@@ -459,8 +488,12 @@ int RunPiped(const Plan& p, const int8_t* ia, const int8_t* ib, const int8_t* ga
   const int C = p.C, cb = (C + 15) / 16;
   const int rmax = (NPU_A_WORDS - (row ? 3 : 2) * cb) / (4 * cb + 2);
   if (rmax < 1) return 0;
-  const int nch = (R + rmax - 1) / rmax;
-  const int rc = (R + nch - 1) / nch;
+  int nch = (R + rmax - 1) / rmax;
+  int rc = (R + nch - 1) / nch;
+  if (LN_K(LN_RC) > 0 && LN_K(LN_RC) < rc) {   // smaller chunks: fit as well
+    rc = LN_K(LN_RC);
+    nch = (R + rc - 1) / rc;
+  }
   // keep: y stays in the A buffer (LN_KEEP), rows at words 0.. as the next
   // FC's LOAD_A puts them; chunk c's R1 is its own rows there, R2 after y
   const int ry = keep ? R * cb : 0;
@@ -501,13 +534,14 @@ int RunPiped(const Plan& p, const int8_t* ia, const int8_t* ib, const int8_t* ga
   // write to y runs on the write channel while b reads), so steps 4, 5
   // prefetch their next table instead (RTL replay: -6%)
 #if LN_RES3
-  const int ld_at_res[3] = {0, 2, nst - 1};     // nst - 1: k == 9
+  const int ld_at_res[3] = {LN_K(LN_AT_A0), LN_K(LN_AT_A1),
+                            LN_K(LN_AT_B) < 0 ? nst - 1 : LN_K(LN_AT_B)};
   const int nres = 3;
 #else
   const int ld_at_res[4] = {0, 2, 4, 5};
   const int nres = 4;
 #endif
-  const int ld_at[2] = {1, 3};
+  const int ld_at[2] = {LN_K(LN_AT_X0), LN_K(LN_AT_X1)};
   const int nld = p.res ? nres : 2;
   const int* at = p.res ? ld_at_res : ld_at;
 
@@ -606,8 +640,12 @@ bool BuildProg(const Plan& p, bool down, bool row, bool keep, LnProg* g) {
   const int R = p.R, C = p.C, cb = (C + 15) / 16;
   const int rmax = (NPU_A_WORDS - (row ? 3 : 2) * cb) / (4 * cb + 2);
   if (rmax < 1) return false;
-  const int nch = (R + rmax - 1) / rmax;
-  const int rc = (R + nch - 1) / nch;
+  int nch = (R + rmax - 1) / rmax;
+  int rc = (R + nch - 1) / nch;
+  if (LN_K(LN_RC) > 0 && LN_K(LN_RC) < rc) {   // smaller chunks: fit as well
+    rc = LN_K(LN_RC);
+    nch = (R + rc - 1) / rc;
+  }
   // keep: y stays in the A buffer (LN_KEEP), rows at words 0.. as the next
   // FC's LOAD_A puts them; chunk c's R1 is its own rows there, R2 after y
   const int ry = keep ? R * cb : 0;
@@ -642,13 +680,14 @@ bool BuildProg(const Plan& p, bool down, bool row, bool keep, LnProg* g) {
     return k < 0 ? p.ew_add : k == 5 ? p.ew5v : p.ew[k];
   };
 #if LN_RES3
-  const int ld_at_res[3] = {0, 2, nst - 1};
+  const int ld_at_res[3] = {LN_K(LN_AT_A0), LN_K(LN_AT_A1),
+                            LN_K(LN_AT_B) < 0 ? nst - 1 : LN_K(LN_AT_B)};
   const int nres = 3;
 #else
   const int ld_at_res[4] = {0, 2, 4, 5};
   const int nres = 4;
 #endif
-  const int ld_at[2] = {1, 3};
+  const int ld_at[2] = {LN_K(LN_AT_X0), LN_K(LN_AT_X1)};
   const int nld = p.res ? nres : 2;
   const int* at = p.res ? ld_at_res : ld_at;
   const int T = nch * nst;

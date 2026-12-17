@@ -249,3 +249,45 @@ RTL 模擬中，命令之間加入 100 cycles 的 CPU 時間後，佇列幾乎�
 
 **修改的檔案**
 `Platform/hw/srcs/NPU.v`、`Platform/hw/srcs/README.md`、`Platform/hw/sim/tb_npu.v`、`Platform/hw/sim/host_npu/npu_model.cc`、`Platform/hw/sim/host_npu/host_ln.cc`、`Platform/sw/project/npu_final.h/.cc`、`Platform/sw/project/layer_norm_npu.cc`
+
+### 優化：一般 GEMM 的 RUN 改在背景計算，重用 A 時不再 clean A；LayerNorm 排程重新搜尋
+
+**問題**
+- 沒有 pump 的 GemmBatch 裡，RUN 要等計算做完，下一個 tile 的 LOAD_Q 才能開始。開了命令佇列後，佇列裡的命令一樣要排在 RUN 後面等。
+- FC 判斷可以重用 A buffer 裡的輸入（不必 LOAD_A）之前，就已經對整個 A 做了 CacheClean。
+- LayerNorm 的分塊（42 / 42 / 41）和預載位置是在舊資料流下選的。之後改了 row sum 重用、只讀一列、輸出留在 A、背景 COPY、命令佇列，最佳排程可能已經改變。
+
+**修改內容**
+`npu_final.cc`：
+- GemmBatch 除了最後一個 RUN，其他 RUN 都加 `NPU_RUN_BG`。和 pump 模式送出的命令序列相同。RUN 讀的 A 和 B bank 由 NPU 的資源表保護，下一個 M chunk 的 LOAD_A、寫同一個 B bank 的 LOAD_B 都會等它；只有寫另一個 Q half 的 LOAD_Q 能和計算重疊。`-DNPU_GEMM_BG=0` 可關閉。
+- 重用 A 的判斷移到 cache 維護之前，重用時不 clean A（這次 GEMM 不從記憶體讀 A）。
+
+`layer_norm_npu.cc`：新增排程參數 `LN_RC`（每個 chunk 的列數）和 `LN_AT_*`（下一個 chunk 的輸入在第幾步載入），預設值就是原本的排程。host 模型加 `-DLN_KNOBS` 時改從環境變數讀，用來搜尋。
+
+**搜尋方法**
+- host 模型新增 `NPU_TRACE_ALL=<dir>`：把每次 LN / FC / ATTN 呼叫的命令依序各存一個檔；`HOST_SAMPLES=n` 只跑前 n 筆。
+- 每個候選排程先在 host 跑一筆，確認輸出和原本逐 byte 相同；再把 17 個 LN 各自連同後面的 FC，以佇列模式（命令間隔 30 cycles）在 RTL 上重放，加總 cycles。
+
+**結果**
+LayerNorm 排程：原本的排程已經是最好的，所以預設值不變。
+
+| 候選 | 17 個 LN + 後面的 FC（cycles） |
+|---|---:|
+| 原本（rc = 42，a 在第 0、2 步，b 在最後一步） | 6,174,904 |
+| b 在第 4 / 5 / 7 / 8 步 | 6,174,793 – 6,174,904 |
+| b 在第 1 / 3 步 | 約 +30k |
+| a 的兩半在其他步 | +15k – +62k |
+| rc = 32 / 25 / 21（4 / 5 / 6 塊） | +34k / +79k / +123k |
+| 所有 table 載入都不算時間（上限） | 5,987,922（−187k） |
+
+- 兩個載入排在同一步時，其中一個不會被送出，輸出就錯了（b 在第 2 步）；搜尋裡有驗證到這種情況。
+- 最後一列是 EW table 完全不用載入時的上限：每筆約省 187k cycles，5 筆約 14 ms。要拿到這部分，需要把 table 留在晶片上（RTL 改動）。
+
+背景 RUN：一筆推論的 32 個 FC 各自在 RTL 上重放，合計 9,999,386 → 9,960,676 cycles，每筆省約 39k cycles，5 筆約 3 ms。重用 A 時不 clean：每筆 17 次，每次約 520 cycles 的 set walk，5 筆估計約 0.7 ms。
+
+**正確性**
+- host 模型：5 筆公開測資和修改前逐 byte 相同，90 筆隨機輸入和 TFLM 參考逐 byte 相同；錯誤恢復測試（`host_qerr.cc`）通過。
+- RTL：用 driver 錄下的 FFN Up → Down 命令（兩種排程），在 4% 和 30% AXI 停頓、命令間隔 0 和 60 cycles 下重放，8 MiB 記憶體和預期 0 byte 不同。
+
+**修改的檔案**
+`Platform/sw/project/npu_final.h/.cc`、`Platform/sw/project/layer_norm_npu.cc`、`Platform/sw/project/fc_npu.cc`（host 模型的 FC trace 標記）、`Platform/hw/sim/host_npu/npu_model.cc`、`Platform/hw/sim/host_npu/host_ln.cc`

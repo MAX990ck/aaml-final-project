@@ -1,6 +1,7 @@
 // Host BERT with the NPU functional model (npu_model.cc): the fused
 // LayerNorm and the elementwise drivers, outputs for every public sample.
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "data_move_npu.h"
 #include "attn_fuse.h"
@@ -15,6 +16,12 @@
 void npu_model_stats(long* cmds, long* toa);
 alignas(16) static uint8_t arena[24 << 20];
 unsigned npu_model_queued(void);
+// LN schedule search (EXTRA=-DLN_KNOBS): a knob from the environment
+int ln_knob(const char* name, int dflt) {
+  const char* e = getenv(name);
+  return e ? atoi(e) : dflt;
+}
+
 int main(int argc, char** argv) {
   const tflite::Model* model = tflite::GetModel(g_model);
   ProjectOpResolver resolver;
@@ -23,7 +30,9 @@ int main(int argc, char** argv) {
   tflite::MicroInterpreter it(model, resolver, arena, sizeof(arena));
   if (it.AllocateTensors() != kTfLiteOk) { printf("alloc failed\n"); return 1; }
   TfLiteTensor* in0 = it.input(0); TfLiteTensor* in1 = it.input(1); TfLiteTensor* out = it.output(0);
-  for (size_t s = 0; s < model_io_sample_count(); ++s) {
+  size_t ns = model_io_sample_count();
+  if (const char* e = getenv("HOST_SAMPLES")) ns = (size_t)atoi(e) < ns ? (size_t)atoi(e) : ns;   // the first n only
+  for (size_t s = 0; s < ns; ++s) {
     model_io_prepare_input(in0, s);
     model_io_prepare_input(in1, s);
     if (it.Invoke() != kTfLiteOk) { printf("invoke failed\n"); return 1; }
