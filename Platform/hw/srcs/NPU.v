@@ -335,7 +335,8 @@ module NPU (
                      C_FLUSH      = 7'h15,
                      C_EW_RUN     = 7'h16,
                      C_SYNC       = 7'h17,
-                     C_STATUS     = 7'h18;
+                     C_STATUS     = 7'h18,
+                     C_TCOPY      = 7'h1A;
 
     localparam [1:0] LD_A = 2'd0, LD_NXK = 2'd1, LD_KXN = 2'd2, LD_Q = 2'd3;
 
@@ -396,7 +397,8 @@ module NPU (
                             ((cpu_f7 <= 7'h08) ||
                              ((cpu_f7 == 7'h10 || cpu_f7 == 7'h11 || cpu_f7 == 7'h12 ||
                                cpu_f7 == 7'h13) && !rs2_i[0]) ||
-                             (cpu_f7 == 7'h16 && (!rs2_i[0] || rs2_i[3])));
+                             (cpu_f7 == 7'h16 && (!rs2_i[0] || rs2_i[3])) ||
+                             (cpu_f7 == 7'h1A));
 
     reg  [70:0] q_mem [0:QD-1];                 // {funct7, rs1, rs2}
     reg  [QB-1:0] q_wp_r, q_rp_r;
@@ -489,7 +491,7 @@ module NPU (
     wire        cmd_status = cmd_npu && (f7 == C_STATUS);
     wire        cmd_job    = cmd_npu && (f7 == C_LOAD_A || f7 == C_LOAD_B || f7 == C_LOAD_Q ||
                                          f7 == C_RUN || f7 == C_CLEAN || f7 == C_FLUSH ||
-                                         f7 == C_EW_RUN || f7 == C_SYNC);
+                                         f7 == C_EW_RUN || f7 == C_SYNC || f7 == C_TCOPY);
 
     // SET_SHAPE check (from rs1 / rs2 directly)
     wire [15:0] sh_k   = c_rs2[15:0];
@@ -615,6 +617,7 @@ module NPU (
     reg  [31:0]  coh_bytes_r;
     reg  [12:0]  a_base_r;                      // LOAD_A: first A word
     reg          ld_tab_r;                      // LOAD_A: write the EW table
+    reg          ld_lane_r;                     //   rs2[6]: the lane tables too (a LUT slot load)
     reg          async_job_r;                   // LOAD_A / LOAD_B: asynchronous
     reg          ld_tset_r;                     // lane table set of the last table load
     reg          ew_tset_r;                     // EW_RUN: lane table set it reads
@@ -862,21 +865,42 @@ module NPU (
     wire         rt_we   = rt_pend_r && !r_we;                 // the loader's R writes go first
     wire signed [31:0] rt_wdata = rt_prod_r;
     wire         lut_we      = a_we && ld_tab_r;
+    // TCOPY (table copy): a LUT slot (words 1024 s ..) to a lane table set,
+    // in the background (after the loads before it). Port B of the LUT reads word i
+    // (cp_i_r), its data comes a cycle later (lutb_q) and goes out as a
+    // table write at lane word i (no LUT write). Holds the LUT and the set
+    // (resource table), so no loader table write meets it.
+    reg          cp_on_r, cp_v1_r, cp_t2_r, cp_set_r, cp_busy_r;
+    reg  [3:0]   cp_src_r;
+    reg  [9:0]   cp_i_r, cp_end_r, cp_a1_r;
+    wire [31:0]  lutb_q;
     // the table writes one cycle later (a register: they fan out to every
     // lane's tables); a job reads the table several cycles after its load
-    reg          lut_we_r, lut_wset_r;
+    reg          lut_we_r, lut_wset_r, lut_lane_r, lut_ram_r;
     reg  [13:0]  lut_waddr_r;
     reg  [31:0]  lut_wdata_r;
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             lut_we_r    <= 1'b0;
             lut_wset_r  <= 1'b0;
+            lut_lane_r  <= 1'b0;
+            lut_ram_r   <= 1'b0;
             lut_waddr_r <= 14'd0;
             lut_wdata_r <= 32'd0;
+        end
+        else if (cp_v1_r) begin                 // the copy (holds the LUT: no loader table write)
+            lut_we_r    <= 1'b1;
+            lut_wset_r  <= cp_set_r;
+            lut_lane_r  <= 1'b0;
+            lut_ram_r   <= 1'b0;
+            lut_waddr_r <= {4'd0, cp_a1_r};
+            lut_wdata_r <= lutb_q;
         end
         else begin
             lut_we_r    <= lut_we;
             lut_wset_r  <= ld_tset_r;
+            lut_lane_r  <= ld_lane_r;
+            lut_ram_r   <= 1'b1;
             lut_waddr_r <= a_waddr[13:0] + {a_base_r[11:0], 2'b00};   // from word 4 rs2[28:16]
             lut_wdata_r <= a_wdata;
         end
@@ -1133,11 +1157,17 @@ module NPU (
         .busy               (ew_busy),
         .done               (ew_done),
 
-        // LUT write (LOAD_A to the table)
+        // LUT write (LOAD_A to the table, or TCOPY)
         .lut_we             (lut_we_r),
         .lut_waddr          (lut_waddr_r),
         .lut_wdata          (lut_wdata_r),
         .lut_wset           (lut_wset_r),
+        .lut_lane           (lut_lane_r),
+        .lut_ram            (lut_ram_r),
+        // TCOPY: LUT port B reads the slot
+        .lutb_ren           (cp_on_r),
+        .lutb_raddr         ({cp_src_r, cp_i_r}),
+        .lutb_q             (lutb_q),
 
         // Row-sum RAM (EW_RUN to A rs2[9])
         .rs_we              (rsw_we_r),
@@ -1418,6 +1448,7 @@ module NPU (
     wire is_load  = (job_r == C_LOAD_A) || (job_r == C_LOAD_B) || (job_r == C_LOAD_Q);
     wire is_cache = (job_r == C_CLEAN) || (job_r == C_FLUSH);
     wire is_sync  = (job_r == C_SYNC);
+    wire is_tcp   = (job_r == C_TCOPY);
     wire coh_need = job_coh_r && (coh_bytes_r != 32'd0);
     // in S_PREP: refuse the job; a RUN with drain behind needs the shape to
     // fit half a C (M * NB <= 512) and half a Q (NB <= 64). From rs2 (stable
@@ -1427,7 +1458,7 @@ module NPU (
     wire rbank_bad = (m_r > 10'd512) &&
                      (((job_r == C_LOAD_A) && !c_rs2[1] && c_rs2[3]) || ((job_r == C_RUN) && c_rs2[8]));
     wire run_toa_bad = (job_r == C_RUN) && c_rs2[10] && (c_rs2[4] || !c_rs2[2]);
-    wire prep_bad = ew_job ? !ew_ok_r : run_toa_bad ||
+    wire prep_bad = ew_job ? !ew_ok_r : is_tcp ? 1'b0 : run_toa_bad ||
                     ((!is_cache && !is_sync && !shape_ok_r) || (run_db_now && !half_ok_r) || rbank_bad);
     // ---------------- resource table (S_PREP hold) ----------------
     // A job may start while background work runs (an async load, a drain
@@ -1505,6 +1536,15 @@ module NPU (
                 else           j_ex[RS_TOA] = 1'b1;   // the A writer
                 if (c_rs2[3] && c_rs2[7]) j_wr[RS_RB + c_rs2[8]] = 1'b1;   // row terms
             end
+            C_TCOPY: begin                           // writes its set; holds the LUT (port B, table writes)
+                // after the loads before it, like the table LOAD_A it
+                // stands for: the next jobs on its set (an EW_RUN beside,
+                // without RS_A) then come after those loads too. Only this
+                // job waits (cp_hold leaves out the loader)
+                j_ex[RS_LDR]           = 1'b1;
+                j_wr[RS_LUT]           = 1'b1;
+                j_wr[RS_TS + c_rs2[4]] = 1'b1;
+            end
             default: ;
         endcase
         // the drain behind: reads its C half, Q half, CT slot, R bank; writes C
@@ -1524,11 +1564,14 @@ module NPU (
                       (|(j_ex & ew_ex_r) || |(j_wr & (ew_rd_r | ew_wr_r)) || |(j_rd & ew_wr_r));
     wire rbg_hold   = rbg_r &&
                       (|(j_ex & rb_ex_r) || |(j_wr & (rb_rd_r | rb_wr_r)) || |(j_rd & rb_wr_r));
-    wire any_bg     = async_busy_r || bg_r || ewbg_r || rbg_r;
+    // TCOPY in the background: it writes the LUT resource and its set
+    wire cp_hold    = cp_busy_r && (j_wr[RS_LUT] || j_rd[RS_LUT] ||
+                                    j_wr[RS_TS + cp_set_r] || j_rd[RS_TS + cp_set_r]);
+    wire any_bg     = async_busy_r || bg_r || ewbg_r || rbg_r || cp_busy_r;
     // SYNC waits for all background work, cache commands for the loads and
     // the drain behind (not for an EW_RUN in the background: the driver
     // keeps its output apart from the ranges it maintains)
-    wire prep_hold  = async_hold || bg_hold || ewbg_hold || rbg_hold || (is_sync && any_bg) ||
+    wire prep_hold  = async_hold || bg_hold || ewbg_hold || rbg_hold || cp_hold || (is_sync && any_bg) ||
                       (is_cache && (async_busy_r || bg_r || rbg_r)) || (ew_job && rt_busy);
     wire wait_ok  = is_load  ? (rd_seen_r && ld_idle && sk_empty) :
                     is_cache ? 1'b1 :
@@ -1580,6 +1623,16 @@ module NPU (
             coh_bytes_r   <= 32'd0;
             a_base_r      <= 13'd0;
             ld_tab_r      <= 1'b0;
+            ld_lane_r     <= 1'b0;
+            cp_on_r       <= 1'b0;
+            cp_v1_r       <= 1'b0;
+            cp_t2_r       <= 1'b0;
+            cp_busy_r     <= 1'b0;
+            cp_set_r      <= 1'b0;
+            cp_src_r      <= 4'd0;
+            cp_i_r        <= 10'd0;
+            cp_end_r      <= 10'd0;
+            cp_a1_r       <= 10'd0;
             async_job_r   <= 1'b0;
             as_ex_r       <= {RS_N{1'b0}};
             as_rd_r       <= {RS_N{1'b0}};
@@ -1707,6 +1760,7 @@ module NPU (
                 // LOAD_A to A or to the table (a lane table set, rs2[4])
                 async_job_r   <= ((job_r == C_LOAD_B) && c_rs2[2]) ||
                                  ((job_r == C_LOAD_A) && c_rs2[2]) ||
+                                 (job_r == C_TCOPY) ||                  // in the background
                                  ((job_r == C_EW_RUN) && c_rs2[6]) ||  // EW in the background
                                  ((job_r == C_RUN) && c_rs2[9] && run_db_now && !c_rs2[7]) ||
                                  ((job_r == C_RUN) && c_rs2[9] && !c_rs2[2]);   // a K tile without a drain
@@ -1723,8 +1777,9 @@ module NPU (
             // the A write target: only a LOAD_A that goes on sets it (an async
             // LOAD_A writes with it while the next jobs pass S_PREP)
             if (state_cs == S_PREP && !prep_hold && job_r == C_LOAD_A) begin
-                a_base_r <= c_rs2[28:16];
-                ld_tab_r <= c_rs2[1];
+                a_base_r  <= c_rs2[28:16];
+                ld_tab_r  <= c_rs2[1];
+                ld_lane_r <= c_rs2[1] && c_rs2[6];
             end
             // EW output to A: from the EW_RUN that goes on to its end (an
             // async load may still write A while a job is held in S_PREP)
@@ -1751,6 +1806,17 @@ module NPU (
                 coh_start_r <= 1'b1;
             end
 
+            // TCOPY: word i read at cp_on, its data written two cycles later;
+            // busy until the last write (a job of the set waits for it)
+            cp_v1_r <= cp_on_r;
+            cp_a1_r <= cp_i_r;
+            cp_t2_r <= cp_v1_r;
+            if (cp_on_r) begin
+                if (cp_i_r == cp_end_r) cp_on_r <= 1'b0;
+                else                    cp_i_r  <= cp_i_r + 10'd1;
+            end
+            if (cp_busy_r && !cp_on_r && !cp_v1_r && !cp_t2_r) cp_busy_r <= 1'b0;
+
             if (state_cs == S_EXEC) begin
                 if (is_load) begin
                     rd_start_r <= 1'b1;
@@ -1768,6 +1834,14 @@ module NPU (
                         as_rd_r      <= j_rd;
                         as_wr_r      <= j_wr;
                     end
+                end
+                else if (is_tcp) begin           // TCOPY: rs1[3:0] slot, rs2[4] set, rs2[7] thresholds only
+                    cp_on_r   <= 1'b1;
+                    cp_busy_r <= 1'b1;
+                    cp_src_r  <= job_addr_r[3:0];
+                    cp_set_r  <= c_rs2[4];
+                    cp_i_r    <= c_rs2[7] ? 10'd512 : 10'd0;
+                    cp_end_r  <= c_rs2[7] ? 10'd766 : 10'd767;
                 end
                 else if (ew_job) begin
                     ew_start_r  <= 1'b1;

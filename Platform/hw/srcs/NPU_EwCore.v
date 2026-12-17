@@ -147,6 +147,11 @@ module NPU_EwCore #(
   input      [13:0]         lut_waddr,          // word
   input      [31:0]         lut_wdata,
   input                     lut_wset,           // lane table set the writes go to
+  input                     lut_lane,           // the lane tables too (word bits 9:0), any slot
+  input                     lut_ram,            // the LUT itself too (0: a TCOPY write, lanes only)
+  input                     lutb_ren,           // TCOPY: port B reads lutb_raddr
+  input      [13:0]         lutb_raddr,
+  output     [31:0]         lutb_q,             //   the word, a cycle later
 
   // Row-sum RAM write (the writer's row sums of an EW_RUN to A)
   input                     rs_we,              // write row rs_waddr's sum
@@ -607,14 +612,18 @@ module NPU_EwCore #(
   wire [13:0]  lut_addr_a = lut_we ? lut_waddr : la0;
 
   always @(posedge clk) begin
-    if (lut_we)
+    if (lut_we && lut_ram)
       lut[lut_addr_a] <= lut_wdata;
     lq0_r <= lut[lut_addr_a];
   end
 
+  // port B: LUT mode, or a TCOPY reading a slot (never both: the resource
+  // table gives the LUT to one of them)
+  wire [13:0]  lut_addr_b = lutb_ren ? lutb_raddr : la1;
   always @(posedge clk) begin
-    lq1_r <= lut[la1];
+    lq1_r <= lut[lut_addr_b];
   end
+  assign lutb_q = lq1_r;
 
   // side data along the pipeline: byte select, odd pair
   reg  [1:0]   sel0_r [0:1];
@@ -749,7 +758,7 @@ module NPU_EwCore #(
   // t is stored as a search tree, one RAM per level and lane (levels 6, 7:
   // block RAM; the rest LUTRAM): t[j] with
   // p = j + 1 = (2n + 1) * 2^(7 - s) sits at level s, node n.
-  wire        par_we  = lut_we && (lut_waddr[13:10] == 4'd0);
+  wire        par_we  = lut_we && ((lut_waddr[13:10] == 4'd0) || lut_lane);
   wire        h0_we   = par_we && (lut_waddr[9:8] == 2'd0);
   wire        h1_we   = par_we && (lut_waddr[9:8] == 2'd1);
   wire        th_we   = par_we && (lut_waddr[9:8] == 2'd2) && (lut_waddr[7:0] != 8'hff);

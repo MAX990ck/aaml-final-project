@@ -306,3 +306,41 @@ RTL 重放：FFN Up → Down 的 cycles 和 16 筆完全相同（1,092,040 / 1,2
 post-route WNS +0.157 ns（0 個違例，WHS +0.011 ns）；CPU 那條路徑變成 +0.295 ns。上板 5 筆公開測資全部 PASS，總時間 1038 ms（67,502,694 cycles）。
 
 上一節的背景 RUN 和略過 clean A 已上板（搭配 16 筆、2 bit 錯誤碼的 bitstream）：5 筆 1038 ms（67.50 M cycles），5/5 PASS，但該 bitstream 的 WNS 是 −0.064 ns，不能使用。
+
+### 優化：LayerNorm 的 EW table 快取在查表 RAM（TCOPY）
+
+**問題**
+- 一個 LayerNorm 分 3 個 chunk，每個 chunk 走同樣 9 張 table（ARITH 參數或門檻），所以每次 LN 從 DDR 載 27 次 table。其中後兩個 chunk 的 18 次，載的是第一個 chunk 已經載過的同一張 table。
+- 64 KiB 的查表 RAM 只有查表模式（MD_LUT）的 EW_RUN 會讀。LN 執行期間它是閒置的。
+
+**修改內容**
+`NPU.v` / `NPU_EwCore.v`：
+- LOAD_A 寫查表時新增 `rs2[6]`：寫到查表的某一個 slot（每 slot 1024 word，共 15 個），同時也寫進 lane table。
+- 新增 TCOPY（0x1A）：把一個 slot 複製回 lane table set。複製用查表 RAM 的 port B，每 cycle 一個 word，約 770 cycles，在背景執行，不經過 AXI。TCOPY 可以放進命令佇列。
+- 資源表：TCOPY 佔住查表 RAM 和它要寫的 set。它也會等前面的載入做完再開始，和它取代的 table LOAD_A 一樣。這點是必要的：beside 的 EW_RUN 不佔 A，原本是靠「等自己的 table → table 載入排在前面的資料載入之後」才保證讀到已載入的資料。第一版沒有等載入，RTL 重放時 EW 讀到還沒寫進 A 的列，輸出錯了。後面的載入仍可以和 TCOPY 同時進行。
+
+`layer_norm_npu.cc`：
+- chunk 0 每一步的 table 用 `LoadTableSlot` / `LoadThresholdsSlot`，同時寫 lane table 和 slot（步驟 i 用 slot i + 1）。
+- chunk 1、2 改成 `TableCopy`。
+- `-DLN_TCACHE=0` 回到原本的做法。
+- 每次 LN 都在自己的 chunk 0 重新填 slot，所以查表模式的 table 載入（會覆寫整個查表 RAM）不影響正確性。
+
+**效果**
+17 個 LN 的命令在 RTL 上以佇列模式重放。修改前後，8 MiB 記憶體 dump 逐 byte 相同。
+
+| AXI 停頓 / 命令間隔 | 修改前（cycles） | TCOPY（cycles） | 每筆 |
+|---|---:|---:|---:|
+| 0% / 0 | 1,429,961 | 1,414,740 | −15,221 |
+| 4% / 30 | 1,460,962 | 1,442,950 | −18,012 |
+| 30% / 60 | 1,702,810 | 1,656,204 | −46,606 |
+
+5 筆合計約 −76k 到 −233k cycles，約 1.2–3.6 ms。
+
+**正確性**
+- host 模型：5 筆公開測資和修改前逐 byte 相同，90 筆隨機輸入和 TFLM 參考逐 byte 相同，錯誤恢復測試（`host_qerr.cc`）通過。
+- RTL：`tb_npu`、`tb_npu_fc`、`tb_npu_ew` 通過。直接測 TCOPY（同步和佇列兩種方式填 slot 再複製到另一組 set）時，lane table 的 H0 / H1 都是 0 word 不同。
+
+**修改的檔案**
+- `Platform/hw/srcs/NPU.v`、`Platform/hw/srcs/NPU_EwCore.v`、`Platform/hw/srcs/README.md`
+- `Platform/sw/project/npu_final.h/.cc`、`Platform/sw/project/layer_norm_npu.cc`
+- `Platform/hw/sim/host_npu/npu_model.cc`

@@ -77,6 +77,9 @@ int ln_knob(const char* name, int dflt);
 #else
 #define LN_K(name) (name)
 #endif
+#ifndef LN_TCACHE
+#define LN_TCACHE 1      // chunk 0 loads step st's table into LUT slot st + 1 too,
+#endif                   // the later chunks copy it back (npu::TableCopy, in the background)
 #ifndef LN_PREPLAN
 #define LN_PREPLAN 1     // RunPiped's calls made in Prepare (LnProg), Eval replays
 #endif                   // them; 0: RunPiped works them out at every Eval
@@ -105,7 +108,7 @@ constexpr int kSteps = 10;
 // would make, in order, with the tensors' pointers as offsets (the arena
 // sets the data pointers after Prepare). The Eval only replays it.
 enum { kPAbs = 0, kPa, kPb, kPGamma, kPBeta, kPY, kPtrs };   // pointer of a call
-enum { kOpLoadA = 0, kOpTable, kOpThr, kOpRowThr, kOpEw, kOpEwToA };
+enum { kOpLoadA = 0, kOpTable, kOpThr, kOpRowThr, kOpEw, kOpEwToA, kOpTCopy };
 struct LnOp {
   uint8_t kind, sel;
   uint8_t chk;              // before it: 1 return 0 if a command failed;
@@ -546,11 +549,17 @@ int RunPiped(const Plan& p, const int8_t* ia, const int8_t* ib, const int8_t* ga
   const int* at = p.res ? ld_at_res : ld_at;
 
   const int T = nch * nst;
-  auto table = [&](int i) -> uint32_t {        // step i's table into set i % 2 (async)
-    const int k = seq[i % nst];
+  // step i's table into set i % 2 (async). LN_TCACHE (more than one chunk):
+  // chunk 0's go to LUT slot st + 1 too, the later chunks copy them back
+  const bool tc = LN_K(LN_TCACHE) && nch > 1;
+  auto table = [&](int i) -> uint32_t {
+    const int k = seq[i % nst], slot = i % nst + 1;
+    const bool thr = k == kThr0 || k == kThr2;
+    if (tc && i >= nst) return npu::TableCopy(slot, i & 1, thr);
     const uint32_t f = NPU_A_ASYNC | NPU_A_TSET(i & 1);
-    if (k == kThr0) return npu::LoadThresholds(p.thr0, f);
-    if (k == kThr2) return npu::LoadThresholds(p.thr2, f);
+    const int32_t* th = k == kThr0 ? p.thr0 : p.thr2;
+    if (tc) return thr ? npu::LoadThresholdsSlot(th, slot, f) : npu::LoadTableSlot(info(k).arith, slot, f);
+    if (thr) return npu::LoadThresholds(th, f);
     return npu::LoadTable(info(k).arith, 3, 1024, f);
   };
   auto rows = [&](int c, int* r0, int* rt) {
@@ -707,14 +716,22 @@ bool BuildProg(const Plan& p, bool down, bool row, bool keep, LnProg* g) {
     o.off = off;
     return o.v;
   };
+  const bool tc = LN_K(LN_TCACHE) && nch > 1;   // as RunPiped
   auto table = [&](int i) {
-    const int k = seq[i % nst];
-    const uint32_t f = NPU_A_ASYNC | NPU_A_TSET(i & 1);
-    if (k == kThr0 || k == kThr2) {
-      put(kOpThr, kPAbs, k == kThr0 ? p.thr0 : p.thr2, 0)[0] = f;
-    } else {
-      put(kOpTable, kPAbs, info(k).arith, 0)[0] = f;
+    const int k = seq[i % nst], slot = i % nst + 1;
+    const bool thr = k == kThr0 || k == kThr2;
+    if (tc && i >= nst) {
+      uint32_t* v = put(kOpTCopy, kPAbs, nullptr, 0);
+      v[0] = (uint32_t)slot;
+      v[1] = (uint32_t)(i & 1);
+      v[2] = thr;
+      return;
     }
+    const uint32_t f = NPU_A_ASYNC | NPU_A_TSET(i & 1);
+    uint32_t* v = thr ? put(kOpThr, kPAbs, k == kThr0 ? p.thr0 : p.thr2, 0)
+                      : put(kOpTable, kPAbs, info(k).arith, 0);
+    v[0] = f;
+    v[1] = tc ? (uint32_t)slot : 0u;           // 0: no slot
   };
   auto rows = [&](int c, int* r0, int* rt) {
     const int ci = down ? nch - 1 - c : c;
@@ -825,10 +842,14 @@ int RunProg(const LnProg& g, const int8_t* ia, const int8_t* ib, const int8_t* g
         r |= npu::LoadA(ptr[o->sel] + o->off, (int)v[0], (int)v[1], 0, (int)v[2], v[3]);
         break;
       case kOpTable:
-        r |= npu::LoadTable(o->abs, 3, 1024, v[0]);
+        r |= v[1] ? npu::LoadTableSlot(o->abs, (int)v[1], v[0]) : npu::LoadTable(o->abs, 3, 1024, v[0]);
         break;
       case kOpThr:
-        r |= npu::LoadThresholds(static_cast<const int32_t*>(o->abs), v[0]);
+        r |= v[1] ? npu::LoadThresholdsSlot(static_cast<const int32_t*>(o->abs), (int)v[1], v[0])
+                  : npu::LoadThresholds(static_cast<const int32_t*>(o->abs), v[0]);
+        break;
+      case kOpTCopy:
+        r |= npu::TableCopy((int)v[0], (int)v[1], v[2] != 0);
         break;
       case kOpRowThr:
         r |= npu::EwRowThrToA((int)v[0], (int)v[1], (int)v[2], (int)v[3], v[4]);

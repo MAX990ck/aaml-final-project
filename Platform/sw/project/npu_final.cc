@@ -552,6 +552,22 @@ uint32_t LoadThresholds(const int32_t* thr, uint32_t flags) {
   return r;
 }
 
+uint32_t LoadTableSlot(const void* p, int slot, uint32_t flags) {
+  return LoadTable(p, 3, 1024, flags | NPU_A_LANES | NPU_A_BASE(slot * 256));
+}
+
+uint32_t LoadThresholdsSlot(const int32_t* thr, int slot, uint32_t flags) {
+  uint32_t r = NPU_CMD(NPU_SET_SHAPE, 1u, (16u << 16) | 1020u);
+  r |= NPU_CMD(NPU_SET_STRIDE, 0u, 0u);
+  r |= NPU_CMD(NPU_LOAD_A, (uintptr_t)thr,
+               NPU_A_TABLE | NPU_A_LANES | NPU_A_BASE(slot * 256 + NPU_TABLE_THR_WORD) | flags);
+  return r;
+}
+
+uint32_t TableCopy(int slot, int set, bool thr) {
+  return NPU_CMD(NPU_TCOPY, (uint32_t)slot, NPU_A_TSET(set) | (thr ? NPU_TC_THR : 0u));
+}
+
 uint32_t EwRowThrToA(int R, int C, int xb, int dst, uint32_t flags) {
   const uint32_t cb = (uint32_t)(C + 15) / 16;
   uint32_t r = NPU_CMD(NPU_SET_EWX, (uint32_t)xb, NPU_EW_CSTEP | cb);

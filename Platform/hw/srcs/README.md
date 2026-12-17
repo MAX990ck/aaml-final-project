@@ -65,7 +65,7 @@ Coherence：一段範圍不到 16 條 line 時逐條 clean / flush（約 40 cycl
 | 06 | SET_EWSHAPE | R（1..1023） | [15:0] C（1..2048）、[18:16] 模式（0..7）；不合回傳 `0xffff_fffd` |
 | 07 / 08 | SET_EWX / SET_EWY | 運算元起始 A word | `{cstep[16], rstep[12:0]}`；SET_EWY [17] = 1：OUT 用上一個 STAT 算好的列參數，不讀 Y |
 | 09 | PERF | 計數器編號 0..15（見 `NPU.v`「Performance counters」、`npu_final.h` `NPU_PC_*`），回傳該計數器 | [0] = 1：讀完後全部清零 |
-| 10 | LOAD_A | A 位址 | [0] coherence、[1] 寫查表、[3] R bank（列修正項寫到 R 的第 512 列起；M ≤ 512）、[28:16] 起始 A word（寫查表時為起始表 word ÷ 4；128 = 只載 ARITH 門檻，表 word 512..766）；[2] async（A 或查表）、查表時 [4] 為 lane table set（ping-pong：載入一組時 EW 用另一組）、[5] 寫 A 時宣告只寫其他工作不用的 A word（不佔資源表的 A；背景 RUN 讀自己的區域，由 driver 保證不重疊） |
+| 10 | LOAD_A | A 位址 | [0] coherence、[1] 寫查表、[3] R bank（列修正項寫到 R 的第 512 列起；M ≤ 512）、[28:16] 起始 A word（寫查表時為起始表 word ÷ 4；128 = 只載 ARITH 門檻，表 word 512..766）；[2] async（A 或查表）、查表時 [4] 為 lane table set（ping-pong：載入一組時 EW 用另一組）、[5] 寫 A 時宣告只寫其他工作不用的 A word（不佔資源表的 A；背景 RUN 讀自己的區域，由 driver 保證不重疊）、查表時 [6]：寫到查表的任一個 slot（表 word 1024 s 起），同時也寫進 [4] 那組 lane table（用 word 的低 10 bit） |
 | 11 | LOAD_B | B 位址 | [0] coherence、[1] = 1：K×N（k-major），0：N×K（n-major，FC filter）、[3] B bank、[4] CT slot 的 bit 1（drain behind：4 個 CT slot = {[4], [3]}）、[2] async（兩種排列都可：K×N 的欄和在 loader 內累加，不讀 CT）：載入一開始指令就完成，CPU 可以接著對另一個 bank 下 RUN；其他工作會等它做完，bus error 由下一個工作回報 |
 | 12 | LOAD_Q | Q 位址 | [0] coherence、[1] = 1：只有 N 個 int32 bias、[3] Q half（drain behind 用，兩份 Q 交替） |
 | 13 | RUN | C 位址 | [0] coherence（flush C）、[1] 第一個 K tile、[2] 最後一個 K tile（requant 並寫回）、[3] B bank、[4] drain behind：最後一個 K tile 的 drain 交給背景（C half [5]、Q half [5]、CT slot {[6], [3]}），指令在交接時就完成，下一個 tile 的 LOAD_B / LOAD_Q / RUN 可以接著下（只限另一個 half / CT slot，或寫另一個 R bank 的 LOAD_A；其他工作等 drain 寫完；drain 的 bus error 由下一個工作回報）、[7] 搭配 [4]：一樣在背景寫回，但指令等自己的 drain 寫完才完成（最後一塊用，計算仍和前一塊的寫回重疊）、[8] drain 讀的 R bank、[9] 搭配 [4]（不含 [7]），或沒有 [2]（K 切塊的中間塊，FFN K-split 用）：計算也放到背景，指令開始後就完成（STATUS bit 3 到交接為止）；不衝突的工作可同時進行（beside 的 EW_RUN、[5] 且寫另一個 R bank 的 LOAD_A、寫另一個 bank 的 LOAD_B） |
@@ -74,10 +74,11 @@ Coherence：一段範圍不到 16 條 line 時逐條 clean / flush（約 40 cycl
 | 17 | SYNC | — | 等所有背景工作（async load、背景 RUN、背景寫回、背景 EW）做完；有未回報的 bus error 回 NPU_BUS |
 | 18 | STATUS | — | 立即回傳 {背景 RUN, 背景 EW, 背景寫回, async load}（bit 3..0） |
 | 19 | QDRAIN | — | 等佇列裡的指令都做完；回傳其中第一個錯誤（NPU_ERR / NPU_BUS）並清除，沒有錯誤回 0 |
+| 1A | TCOPY | 查表 slot s（1..15） | 把 slot s 的表 word 1024 s + 0..767 複製到 lane table set [4]（H0、H1、門檻），[7] = 1 時只複製門檻（word 512..766）。在背景執行（指令開始後就完成），不經過 AXI；約 770 cycles。和它取代的 table LOAD_A 一樣，會等前面的載入做完再開始（之後用這組 table 的工作，例如不佔 A 的 beside EW_RUN，因此也排在那些載入之後），但後面的載入可以和它同時進行。查表模式（MD_LUT）的 EW_RUN 和其他 table 載入會等它做完 |
 
 funct3 = 0 是 COMP（回傳 rs1 + rs2 + funct7）。
 
-**指令佇列（funct3 = 3）**：同樣的指令改用 funct3 = 3 送出時，下列指令會放進 8 筆的佇列：設定指令（00–08）、不帶 [0] 的 LOAD_A / LOAD_B / LOAD_Q / RUN，以及不做 coherence 的 EW_RUN。CPU 下一個 cycle 就能繼續（回傳 0），NPU 依序執行；佇列滿時 CPU 會等。
+**指令佇列（funct3 = 3）**：同樣的指令改用 funct3 = 3 送出時，下列指令會放進 8 筆的佇列：設定指令（00–08）、不帶 [0] 的 LOAD_A / LOAD_B / LOAD_Q / RUN、不做 coherence 的 EW_RUN，以及 TCOPY。CPU 下一個 cycle 就能繼續（回傳 0），NPU 依序執行；佇列滿時 CPU 會等。
 - 其他指令（funct3 = 3 送出的也一樣）會等佇列清空才執行，並照常回傳結果。
 - 需要 D-cache 的工作（CLEAN、FLUSH、帶 [0] 的工作）一定直接執行，因為一致性埠只在 CPU 停在 NPU 指令上時運作（`dcache_coh_port.v`）。
 - 佇列裡第一個錯誤會被記下來，之後排隊的指令全部丟棄。SYNC 會回報這個錯誤但不清除，QDRAIN 回報並清除。
