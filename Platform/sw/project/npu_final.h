@@ -37,7 +37,7 @@
 #define NPU_PERF 0x09        // rs1 = counter (NPU_PC_*), returns it; rs2 = 1: then clear all
 #define NPU_LOAD_A 0x10      // rs1 = A, rs2 = NPU_COH | NPU_A_TABLE | NPU_A_BASE(word)
 #define NPU_LOAD_B 0x11      // rs1 = B, rs2 = NPU_COH | NPU_B_KXN | NPU_B_ASYNC | NPU_BANK(b)
-#define NPU_LOAD_Q 0x12      // rs1 = records or biases, rs2 = NPU_COH | NPU_Q_BIAS_ONLY
+#define NPU_LOAD_Q 0x12      // rs1 = N int32 biases, rs2 = NPU_COH | NPU_Q_BIAS_ONLY
 #define NPU_RUN 0x13         // rs1 = C, rs2 = NPU_COH | NPU_RUN_INIT | NPU_RUN_DRAIN | NPU_BANK(b)
 #define NPU_CACHE_CLEAN 0x14 // rs1 = address, rs2 = bytes
 #define NPU_CACHE_FLUSH 0x15 // rs1 = address, rs2 = bytes
@@ -47,7 +47,8 @@
                              // background, 1 drain behind, 0 async load
 #define NPU_QDRAIN 0x19      // waits for every queued command; their first error, else 0
 
-#define NPU_Q_UNIFORM 1u     // SET_QUANT: mult / shift from SET_MULT
+#define NPU_Q_UNIFORM 1u     // SET_QUANT: mult / shift from SET_MULT (required: the
+                             // NPU has no per-channel quantization)
 #define NPU_Q_ZP 2u          // SET_QUANT: zero-point terms (oa, ob, kconst)
 #define NPU_Q_BIAS 4u        // SET_QUANT: add the LOAD_Q bias
 #define NPU_COH 1u           // job: keep the D-cache coherent
@@ -69,7 +70,7 @@
                                               // completes at once, the compute runs in the
                                               // background (STATUS bit 3)
 #define NPU_A_RBANK(b) ((uint32_t)(b) << 3)   // LOAD_A: R bank it writes (bank 1: M <= 512)
-#define NPU_Q_BIAS_ONLY 2u   // LOAD_Q: N int32 biases
+#define NPU_Q_BIAS_ONLY 2u   // LOAD_Q: N int32 biases (required)
 #define NPU_RUN_INIT 2u
 #define NPU_RUN_DRAIN 4u
 #define NPU_A_TABLE 2u       // LOAD_A: write the EW lane tables (words 0 .. 1023)

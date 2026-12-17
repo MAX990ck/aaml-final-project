@@ -310,6 +310,18 @@ module tb_npu;
     cmd_ok(7'h13, BASE + C_AT, 32'd6, t_run);
     $display("illegal C: 2 checks, %0d errors so far", errors);
 
+    // per-channel quantization is gone: SET_QUANT without rs2[0], LOAD_Q of
+    // records and a drain RUN after it are refused
+    cmd(3'd1, 7'h01, 32'h007f_8000, 32'd0, res, t_set);
+    if (res !== ERR) begin errors = errors + 1; $display("ERROR: per-channel SET_QUANT accepted"); end
+    cmd(3'd1, 7'h13, BASE + C_AT, 32'd6, res, t_run);
+    if (res !== ERR) begin errors = errors + 1; $display("ERROR: drain RUN after it: %h", res); end
+    cmd(3'd1, 7'h12, BASE + Q_AT, 32'd0, res, t_set);
+    if (res !== ERR) begin errors = errors + 1; $display("ERROR: LOAD_Q of records accepted"); end
+    cmd_ok(7'h01, 32'h007f_8000, 32'd1, t_set);
+    cmd_ok(7'h13, BASE + C_AT, 32'd6, t_run);
+    $display("per-channel refused: 3 checks, %0d errors so far", errors);
+
     $display("tb_npu: %0d cases, coherence lines %0d, model errors %0d, errors %0d -> %s",
              ncases, coh_lines, u_mem.errors, errors,
              (errors == 0 && u_mem.errors == 0) ? "PASS" : "FAIL");

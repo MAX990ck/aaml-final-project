@@ -35,14 +35,13 @@
 //      in byte i; row t is word t / 4 of bank t % 4 (128-bit banks with byte
 //      enables, so a loader writes 4 bytes per cycle in either source
 //      layout: 4 n of one k into one bank, or 4 k of one n into all banks)
-//   Q  channel n (0 .. 16 NB - 1) in lane n % 4, word n / 4:
-//      {shift[5:0], mult[31:0], bias[31:0]}
+//   Q  channel n (0 .. 16 NB - 1) in lane n % 4, word n / 4: bias (int32)
 //   CT channel n in lane n % 4, word n / 4 (n < 512): column term
 //   R  word m: row term
 // Requantization input: acc + bias, where bias = Q bias (with cfg_q_bias)
 // + CT[n] + R[m] (the last two only with cfg_zp: the loaders' zero-point
-// terms of a job whose K is not split); mult / shift from Q, or cfg_mult /
-// cfg_shift with cfg_q_uni (per-tensor quantization).
+// terms of a job whose K is not split); one mult / shift for the job,
+// cfg_mult / cfg_shift (per-tensor quantization).
 //   out_data: C[m][16nb + 4g + i] in byte i, in order m, nb, g.
 // K and N are padded to 16 by the loader (zeros in A / B, any params).
 //
@@ -54,7 +53,7 @@
 //
 // Contract
 //   1. Work: out = requant(A * B + bias) for the tile set when cfg_drain
-//      (mult / shift from Q, or cfg_mult / cfg_shift with cfg_q_uni);
+//      (mult / shift = cfg_mult / cfg_shift);
 //      without cfg_drain, only C is updated (later k tiles follow).
 //   2. Acceptance: start is a pulse while busy is low (config sampled).
 //   3. Stability: buffers and quant params stay while busy.
@@ -73,6 +72,7 @@
 //          2026-12-12  drain behind the next job (cfg_db): C halves, Q
 //                      halves, four CT slots, drain params copied at the
 //                      hand-over
+//          2026-12-18  Q holds biases only (32-bit): mult / shift per job
 //////////////////////////////////////////////////////////////////////////////////
 
 
@@ -112,10 +112,9 @@ module NPU_GemmCore #(
   input      signed [7:0]   cfg_out_zp,         // output zero point
   input      signed [7:0]   cfg_act_min,        // clamp low
   input      signed [7:0]   cfg_act_max,        // clamp high
-  input                     cfg_q_uni,          // one mult / shift (cfg_*)
   input                     cfg_q_bias,         // add the Q bias
-  input      signed [31:0]  cfg_mult,           // with cfg_q_uni
-  input      signed [5:0]   cfg_shift,          // with cfg_q_uni
+  input      signed [31:0]  cfg_mult,           // requant multiplier of every channel
+  input      signed [5:0]   cfg_shift,          //   and its shift
   input                     cfg_zp,             // add CT[n] + R[m]
   output                    busy,               // a job runs
   output reg                done,               // Pulse: job finished
@@ -135,7 +134,7 @@ module NPU_GemmCore #(
   input      [4*128-1:0]    b_wdata,            // bank j data at [128j +: 128]
   input                     q_we,               // quant param write
   input      [Q_AW+1:0]     q_waddr,            // channel
-  input      [69:0]         q_wdata,            // {shift, mult, bias}
+  input      [31:0]         q_wdata,            // bias
   input      [3:0]          ct_we,              // CT write, one bit per lane
   input      [CT_AW+1:0]    ct_waddr,           // {slot, CT word}
   input      [4*32-1:0]     ct_wdata,           // lane j at [32j +: 32]
@@ -222,7 +221,7 @@ module NPU_GemmCore #(
   reg                  job_r;
   reg                  wait_out_r;                // sequencer done, outputs pending
   reg signed [7:0]     out_zp_r, act_min_r, act_max_r;
-  reg                  q_uni_r, q_bias_r, zp_r;
+  reg                  q_bias_r, zp_r;
   reg                  bbank_r;                   // B bank of the job
   reg [1:0]            ctslot_r;                  // CT slot of the job
   reg                  db_r, half_r;              // drain behind, C / Q half
@@ -233,7 +232,7 @@ module NPU_GemmCore #(
 
   // the drain's own copy (taken at the hand-over)
   reg signed [7:0]     d_out_zp_r, d_act_min_r, d_act_max_r;
-  reg                  d_q_uni_r, d_q_bias_r, d_zp_r;
+  reg                  d_q_bias_r, d_zp_r;
   reg [1:0]            d_ctslot_r;
   reg                  d_db_r, d_half_r;
   reg                  rbank_r, d_rbank_r;
@@ -252,7 +251,6 @@ module NPU_GemmCore #(
       out_zp_r   <= 8'sd0;
       act_min_r  <= -8'sd128;
       act_max_r  <= 8'sd127;
-      q_uni_r    <= 1'b0;
       q_bias_r   <= 1'b0;
       zp_r       <= 1'b0;
       bbank_r    <= 1'b0;
@@ -265,7 +263,6 @@ module NPU_GemmCore #(
       d_out_zp_r  <= 8'sd0;
       d_act_min_r <= -8'sd128;
       d_act_max_r <= 8'sd127;
-      d_q_uni_r   <= 1'b0;
       d_q_bias_r  <= 1'b0;
       d_zp_r      <= 1'b0;
       d_ctslot_r  <= 2'd0;
@@ -282,7 +279,6 @@ module NPU_GemmCore #(
         out_zp_r  <= cfg_out_zp;
         act_min_r <= cfg_act_min;
         act_max_r <= cfg_act_max;
-        q_uni_r   <= cfg_q_uni;
         q_bias_r  <= cfg_q_bias;
         zp_r      <= cfg_zp;
         bbank_r   <= cfg_bbank;
@@ -297,7 +293,6 @@ module NPU_GemmCore #(
         d_out_zp_r  <= out_zp_r;
         d_act_min_r <= act_min_r;
         d_act_max_r <= act_max_r;
-        d_q_uni_r   <= q_uni_r;
         d_q_bias_r  <= q_bias_r;
         d_zp_r      <= zp_r;
         d_ctslot_r  <= ctslot_r;
@@ -556,11 +551,11 @@ module NPU_GemmCore #(
   end
 
   // ---------------- Q buffer: 4 lanes ----------------
-  reg  [69:0]          q_mem0 [0:(1<<Q_AW)-1];
-  reg  [69:0]          q_mem1 [0:(1<<Q_AW)-1];
-  reg  [69:0]          q_mem2 [0:(1<<Q_AW)-1];
-  reg  [69:0]          q_mem3 [0:(1<<Q_AW)-1];
-  reg  [4*70-1:0]      q_rdata;
+  reg  [31:0]          q_mem0 [0:(1<<Q_AW)-1];
+  reg  [31:0]          q_mem1 [0:(1<<Q_AW)-1];
+  reg  [31:0]          q_mem2 [0:(1<<Q_AW)-1];
+  reg  [31:0]          q_mem3 [0:(1<<Q_AW)-1];
+  reg  [4*32-1:0]      q_rdata;
   // the drain's Q word: + 256 in Q half 1
   wire [Q_AW-1:0]      dr_qad = dr_qaddr + {d_half_r, {(Q_AW-1){1'b0}}};
 
@@ -636,10 +631,10 @@ module NPU_GemmCore #(
   always @(posedge clk) begin
     for (lj = 0; lj < 4; lj = lj + 1) begin
       ppu_acc[32*lj +: 32]  <= c_dr_q[32*(4*dr_g_d + lj) +: 32];
-      ppu_bias[32*lj +: 32] <= (d_q_bias_r ? q_rdata[70*lj +: 32] : 32'd0) +
+      ppu_bias[32*lj +: 32] <= (d_q_bias_r ? q_rdata[32*lj +: 32] : 32'd0) +
                                (d_zp_r ? ct_rdata[32*lj +: 32] + r_rdata : 32'd0);
-      ppu_mult[32*lj +: 32] <= d_q_uni_r ? d_mult_r  : q_rdata[70*lj + 32 +: 32];
-      ppu_shift[6*lj +: 6]  <= d_q_uni_r ? d_shift_r : q_rdata[70*lj + 64 +: 6];
+      ppu_mult[32*lj +: 32] <= d_mult_r;
+      ppu_shift[6*lj +: 6]  <= d_shift_r;
     end
   end
 

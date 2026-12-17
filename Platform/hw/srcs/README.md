@@ -35,7 +35,7 @@ R[m]    = ob · Σk A[m][k]                 （A loader 算）
 
 所以 `Σ (A + oa)(B + ob) + bias` 和 TFLM 的 FullyConnected（per-tensor，input / filter offset）與 BatchMatMul 完全相同。
 
-Buffer（`NPU_GemmCore` 參數）：A 128 KiB（`M·ceil(K/16) ≤ 8192`）、B 32 KiB × 2 bank（每個 bank `ceil(N/16)·ceil(K/16) ≤ 128`；一個 bank 在算時，另一個可以同時載入下一個 tile）、C 64 KiB int32（`M·ceil(N/16) ≤ 1024`）、Q 2048 channel、CT 512 channel、R 1024 row。
+Buffer（`NPU_GemmCore` 參數）：A 128 KiB（`M·ceil(K/16) ≤ 8192`）、B 32 KiB × 2 bank（每個 bank `ceil(N/16)·ceil(K/16) ≤ 128`；一個 bank 在算時，另一個可以同時載入下一個 tile）、C 64 KiB int32（`M·ceil(N/16) ≤ 1024`）、Q 2048 channel（只存 int32 bias）、CT 512 channel、R 1024 row。
 
 Elementwise / row 引擎（`NPU_EwCore`，SET_EWSHAPE `rs2[18:16]` 選模式）：
 
@@ -57,7 +57,7 @@ Coherence：一段範圍不到 16 條 line 時逐條 clean / flush（約 40 cycl
 | funct7 | 名稱 | rs1 | rs2 |
 |---:|---|---|---|
 | 00 | SET_SHAPE | M（1..1023） | `N<<16 \| K`（1..2048）；不合 buffer 回傳 `0xffff_fffd` |
-| 01 | SET_QUANT | `act_max<<16 \| act_min<<8 \| out_zp` | [0] 統一 mult/shift、[1] zero-point 項、[2] 加 Q bias |
+| 01 | SET_QUANT | `act_max<<16 \| act_min<<8 \| out_zp` | [0] 統一 mult/shift（必須為 1：沒有 per-channel，0 回 NPU_ERR，之後要 requant 的 RUN 也被拒）、[1] zero-point 項、[2] 加 Q bias |
 | 02 | SET_MULT | mult | shift |
 | 03 | SET_ZP | oa（= −A zp） | ob（= −B zp） |
 | 04 | SET_KCONST | K·oa·ob | — |
@@ -67,7 +67,7 @@ Coherence：一段範圍不到 16 條 line 時逐條 clean / flush（約 40 cycl
 | 09 | PERF | 計數器編號 0..15（見 `NPU.v`「Performance counters」、`npu_final.h` `NPU_PC_*`），回傳該計數器 | [0] = 1：讀完後全部清零 |
 | 10 | LOAD_A | A 位址 | [0] coherence、[1] 寫 EW 表、[3] R bank（列修正項寫到 R 的第 512 列起；M ≤ 512）、[28:16] 起始 A word（寫 EW 表時為起始表 word ÷ 4；128 = 只載 ARITH 門檻，表 word 512..766）；[2] async（A 或 EW 表）、EW 表時 [4] 為 lane table set（ping-pong：載入一組時 EW 用另一組）、[5] 寫 A 時宣告只寫其他工作不用的 A word（不佔資源表的 A；背景 RUN 讀自己的區域，由 driver 保證不重疊） |
 | 11 | LOAD_B | B 位址 | [0] coherence、[1] = 1：K×N（k-major），0：N×K（n-major，FC filter）、[3] B bank、[4] CT slot 的 bit 1（drain behind：4 個 CT slot = {[4], [3]}）、[2] async（兩種排列都可：K×N 的欄和在 loader 內累加，不讀 CT）：載入一開始指令就完成，CPU 可以接著對另一個 bank 下 RUN；其他工作會等它做完，bus error 由下一個工作回報 |
-| 12 | LOAD_Q | Q 位址 | [0] coherence、[1] = 1：只有 N 個 int32 bias、[3] Q half（drain behind 用，兩份 Q 交替） |
+| 12 | LOAD_Q | Q 位址 | [0] coherence、[1] = 1：N 個 int32 bias（必須為 1，0 回 NPU_ERR）、[3] Q half（drain behind 用，兩份 Q 交替） |
 | 13 | RUN | C 位址 | [0] coherence（flush C）、[1] 第一個 K tile、[2] 最後一個 K tile（requant 並寫回）、[3] B bank、[4] drain behind：最後一個 K tile 的 drain 交給背景（C half [5]、Q half [5]、CT slot {[6], [3]}），指令在交接時就完成，下一個 tile 的 LOAD_B / LOAD_Q / RUN 可以接著下（只限另一個 half / CT slot，或寫另一個 R bank 的 LOAD_A；其他工作等 drain 寫完；drain 的 bus error 由下一個工作回報）、[7] 搭配 [4]：一樣在背景寫回，但指令等自己的 drain 寫完才完成（最後一塊用，計算仍和前一塊的寫回重疊）、[8] drain 讀的 R bank、[9] 搭配 [4]（不含 [7]），或沒有 [2]（K 切塊的中間塊，FFN K-split 用）：計算也放到背景，指令開始後就完成（STATUS bit 3 到交接為止）；不衝突的工作可同時進行（beside 的 EW_RUN、[5] 且寫另一個 R bank 的 LOAD_A、寫另一個 bank 的 LOAD_B） |
 | 14 / 15 | CACHE_CLEAN / FLUSH | 位址 | bytes |
 | 16 | EW_RUN | 輸出位址（列距同 SET_STRIDE rs2；RSUM 每列 4 bytes、STAT 8 bytes）；[3] = 1 時為 `列距(A words) << 16 \| 起始 A word` | [0] coherence、[2] 和 async LOAD_A 並行、[3] = 1：輸出寫回 A buffer（同 LOAD_A 的排列，可以就是本次的 X / Y 區域：每個 word 先讀後寫；不做 coherence，不和 async load 並行），給下一個 EW_RUN 當運算元（LayerNorm 融合）；ARITH 8 lanes，寫回 A 時每 cycle 2 words（8 bytes）；[4] = 1（RSUM）：每列紀錄的 word 0 改成「門檻 ≤ 列和的個數 − 128」（ARITH 門檻表；LayerNorm 的 MEAN 直接寫成列運算元）；[5] lane table set；[6] = 1：背景執行（開始後指令就完成；不衝突的 GEMM、載入可同時進行；輸出走自己的 OutWriter；錯誤由下一個工作或 SYNC 回報）；[9] = 1（搭配 [3]）：每列 C 個輸出 byte 的和另外寫進 EW core 的 row-sum RAM（列長 ≥ 64 bytes）；[10] = 1（RSUM 搭配 [4]）：列和改從 row-sum RAM 取（前一個帶 [9] 的 EW_RUN 的各列），不讀 A buffer（LayerNorm 的 MEAN） |
@@ -111,6 +111,8 @@ funct3 = 0 是 COMP（回傳 rs1 + rs2 + funct7）。
 **非法輸出位址不再卡住**：RUN / EW_RUN 的輸出列落在 0x6000_0000..0x6800_0000 之外時，VectorWriter 會拒絕這一列，而且不收它的資料。原本 OutWriter 停在 OW_DATA 等資料被收走，整個 NPU 就卡住。現在 OutWriter 遇到第一個非法列之後，這個 job 剩下的列都不送命令、資料直接丟掉，結果流照常排空，命令回 NPU_BUS。`tb_npu` 和 `tb_npu_ew` 各測一次，之後下一個 job 正常。
 
 **row terms 用 job 開始時的 C**：背景 EW_RUN 寫 A 並帶 row terms 時，若旁邊插入 SET_EWSHAPE，原本 row terms 的列尾遮罩會改用新的 C（舊 RTL 在這個測試錯 1651 個）。現在 C 在 job 開始時存進 `rt_cols_r`。`tb_npu_ew` 的 `run_att` 加了背景版本（插一個 C = 16 的 SET_EWSHAPE）。
+
+**Q 只存 bias**：driver 一律用 SET_MULT 的單一 mult / shift，從沒用過 per-channel 的 {bias, mult, shift} 記錄，所以 Q RAM 從每 channel 70 bit 改成 32 bit，PPU 的 mult / shift 直接接 job 的設定，loader 也不再組記錄。
 
 **移除 LUT 模式（mode 0）**：64 KiB 的 `lut[]`（16K×32，約 16 個 RAMB36）、兩個讀口和 6 級查表 pipeline 拿掉了，資源表也少了 RS_LUT。driver 在 BERT 裡所有 binary op 都已用 ARITH（每 cycle 8 個元素，查表只有 2 個），LUT 模式在整個推論中執行 0 次，所以效能不變：49 個 FC / LN call 的 co-sim replay 輸出完全相同，cycle 只有一個從中段切開的 trace（第一個 EW_RUN 沒有 SET_EWSHAPE，兩版都回 NPU_ERR）差 300 cycle。
 

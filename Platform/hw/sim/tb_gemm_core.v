@@ -28,7 +28,9 @@ module tb_gemm_core;
   reg  [511:0]      b_wdata = 0;
   reg  [10:0]       q_waddr = 0;
   reg  [31:0]       a_wdata = 0;
-  reg  [69:0]       q_wdata = 0;
+  reg  [31:0]       q_wdata = 0;
+  reg signed [31:0] cfg_mult = 0;
+  reg signed [5:0]  cfg_shift = 0;
   wire              out_valid;
   reg               out_ready = 0;
   wire [31:0]       out_data;
@@ -54,10 +56,9 @@ module tb_gemm_core;
     .cfg_out_zp  (cfg_out_zp),
     .cfg_act_min (cfg_act_min),
     .cfg_act_max (cfg_act_max),
-    .cfg_q_uni   (1'b0),
     .cfg_q_bias  (1'b1),
-    .cfg_mult    (32'sd0),
-    .cfg_shift   (6'sd0),
+    .cfg_mult    (cfg_mult),                     // one pair per case (the file repeats it)
+    .cfg_shift   (cfg_shift),
     .cfg_zp      (1'b0),
     .busy        (busy),
     .done        (done),
@@ -146,7 +147,8 @@ module tb_gemm_core;
           for (n = 0; n < N; n = n + 1) begin
             r = $fscanf(fd, "%d %d %d", bias, mult, sh);
             @(negedge clk);
-            q_we = 1; q_waddr = n; q_wdata = {sh[5:0], mult[31:0], bias[31:0]};
+            q_we = 1; q_waddr = n; q_wdata = bias;
+            cfg_mult = mult; cfg_shift = sh;
           end
           @(negedge clk); q_we = 0;
           for (i = 0; i < M * N; i = i + 1) r = $fscanf(fd, "%d", E[i]);

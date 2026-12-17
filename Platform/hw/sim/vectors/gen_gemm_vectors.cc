@@ -1,4 +1,4 @@
-// Test cases for NPU_GemmCore: int8 GEMM + per-channel requant, expected
+// Test cases for NPU_GemmCore: int8 GEMM + per-tensor requant, expected
 // values from TFLM's MultiplyByQuantizedMultiplier (the FullyConnected output
 // stage with the input zero point folded into the bias).
 //
@@ -7,7 +7,8 @@
 //   per case: M KB NB nruns zp act_min act_max
 //     per run: init drain, then A (M x K/nruns, row-major),
 //              then B (K/nruns x N, row-major [k][n])
-//     N lines: bias mult shift
+//     N lines: bias mult shift (mult / shift the same on every line: the
+//       core takes one pair, cfg_mult / cfg_shift)
 //     M x N expected int8
 //
 //   B=<TFLM src>; g++ -O2 -fwrapv -std=c++14 -I$B -I$B/third_party/gemmlowp \
@@ -38,10 +39,13 @@ int main() {
     std::vector<int> A(c.M * c.K), B(c.K * c.N), bias(c.N), mult(c.N), shift(c.N);
     for (auto& v : A) v = i8();
     for (auto& v : B) v = i8();
+    const int ci = (int)(&c - cases);
+    const int mu = (int)((1u << 30) + rng() % (1u << 30));
+    const int sh = (ci % 4 == 3) ? (int)(rng() % 3) : -(int)(rng() % 13);   // some left shifts
     for (int n = 0; n < c.N; ++n) {
       bias[n] = (int)(rng() % 200001) - 100000;
-      mult[n] = (int)((1u << 30) + rng() % (1u << 30));
-      shift[n] = (n % 7 == 3) ? (int)(rng() % 3) : -(int)(rng() % 13);
+      mult[n] = mu;
+      shift[n] = sh;
     }
     printf("%d %d %d %d %d %d %d\n", c.M, KB, NB, c.runs, zp, lo, hi);
     const int Kr = c.K / c.runs;

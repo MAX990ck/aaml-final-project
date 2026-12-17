@@ -18,8 +18,7 @@
 //   |        |      |                 | bytes 4(g%4) ..; column sums kept in |
 //   |        |      |                 | the loader (row 0 sets), CT[4g ..]   |
 //   |        |      |                 | written at the last row (scaled)     |
-//   | Q      | n    | 0 bias, 1 mult, | Q channel n at the row's last group; |
-//   |        |      | 2 shift, 3 -    | a 1-group row is a bias only         |
+//   | Q      | n    | 0 bias          | Q channel n (rows of one group)      |
 // Rows past the valid rows (zero padding) are written to B but add nothing
 // to the sums. KB = K / 16 of the job.
 //
@@ -40,6 +39,7 @@
 // Author: final project NPU
 // History: 2026-12-10  first version
 //          2026-12-13  B_KXN column sums in the loader (no CT reads)
+//          2026-12-18  Q: biases only (32-bit), no per-channel mult / shift
 //////////////////////////////////////////////////////////////////////////////////
 
 
@@ -85,7 +85,7 @@ module NPU_TileLoader #(
   output reg [4*128-1:0]     b_wdata,
   output reg                 q_we,
   output reg [Q_AW+1:0]      q_waddr,
-  output reg [69:0]          q_wdata,
+  output reg [31:0]          q_wdata,
   output reg [3:0]           ct_we,
   output reg [CT_AW-1:0]     ct_waddr,
   output reg [4*32-1:0]      ct_wdata,
@@ -130,8 +130,6 @@ module NPU_TileLoader #(
   wire [127:0]         ks_old = ksum[g_idx[CT_AW-1:0]];
 
   // Q assembly
-  reg [31:0]           q_bias_r, q_mult_r;
-  reg [5:0]            q_shift_r;
 
   assign idle = !rs_v_r && !km_v_r && !km2_v_r && !g_valid;
 
@@ -173,9 +171,6 @@ module NPU_TileLoader #(
       km2_v_r   <= 1'b0;
       km2_addr_r <= {CT_AW{1'b0}};
       km2_sum_r <= 128'd0;
-      q_bias_r  <= 32'd0;
-      q_mult_r  <= 32'd0;
-      q_shift_r <= 6'd0;
       a_we      <= 1'b0;
       b_we      <= 4'd0;
       q_we      <= 1'b0;
@@ -250,14 +245,9 @@ module NPU_TileLoader #(
             end
           end
           default: begin                        // MODE_Q
-            if (g_idx[1:0] == 2'd0) q_bias_r <= g_data;
-            if (g_idx[1:0] == 2'd1) q_mult_r <= g_data;
-            if (g_idx[1:0] == 2'd2) q_shift_r <= g_data[5:0];
-            if (g_row_last) begin
-              q_we    <= !g_pad_row;
-              q_waddr <= g_row[Q_AW+1:0];
-              q_wdata <= (g_idx == 0) ? {6'd0, 32'd0, g_data} : {q_shift_r, q_mult_r, q_bias_r};
-            end
+            q_we    <= !g_pad_row;
+            q_waddr <= g_row[Q_AW+1:0];
+            q_wdata <= g_data;
           end
         endcase
       end

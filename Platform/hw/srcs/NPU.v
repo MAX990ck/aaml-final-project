@@ -32,7 +32,8 @@
 //                  else it returns NPU_ERR).
 //                  Returns 0, or NPU_ERR (then LOAD / RUN are refused).
 //   01 SET_QUANT   rs1 = {act_max[23:16], act_min[15:8], out_zp[7:0]},
-//                  rs2[0] = one mult / shift (SET_MULT; per-tensor),
+//                  rs2[0] = 1: one mult / shift (SET_MULT; per-tensor;
+//                  0 is refused: NPU_ERR, and so is the next drain RUN),
 //                  rs2[1] = add the zero-point terms (SET_ZP, SET_KCONST),
 //                  rs2[2] = add the Q bias (LOAD_Q)
 //   02 SET_MULT    rs1 = output multiplier, rs2 = shift (-31..30)
@@ -76,8 +77,8 @@
 //                  it; its bus error is reported by the next job);
 //                  rs2[4] = CT slot bit 1 (slot = {rs2[4], bank}: the
 //                  column terms of this load, see RUN)
-//   12 LOAD_Q      rs1 = N records {bias, mult, shift, 0} (int32 each), or
-//                  with rs2[1] N int32 biases (mult / shift from SET_MULT);
+//   12 LOAD_Q      rs1 = N int32 biases, rs2[1] = 1 (0, per-channel
+//                  records, is refused: NPU_ERR); mult / shift from SET_MULT;
 //                  rs2[3] = Q half (N <= 1024 for half 1)
 //   13 RUN         rs1 = C[0][0] (M rows of N int8); rs2[1] = first K tile
 //                  (C = A * B), rs2[2] = last K tile (requantize and write
@@ -351,7 +352,7 @@ module NPU (
     reg                shape_ok_r;
     reg                half_ok_r;               // the shape fits half a C / Q (drain behind)
     reg  signed [7:0]  out_zp_r, act_min_r, act_max_r;
-    reg                q_uni_r, zp_en_r, q_bias_r;
+    reg                q_ok_r, zp_en_r, q_bias_r;   // q_ok_r: SET_QUANT rs2[0] (per-tensor)
     reg  signed [31:0] mult_r;
     reg  signed [5:0]  shift_r;
     reg  signed [9:0]  oa_r, ob_r;
@@ -485,6 +486,7 @@ module NPU (
     wire        cmd_npu    = cmd_accept && (c_f3[2:0] == F3_NPU);
     wire        cmd_shape  = cmd_npu && (f7 == C_SET_SHAPE);
     wire        cmd_ewshape = cmd_npu && (f7 == C_SET_EWSHAPE);
+    wire        cmd_quant  = cmd_npu && (f7 == C_SET_QUANT);
     wire        cmd_perf   = cmd_npu && (f7 == C_PERF);
     wire        cmd_status = cmd_npu && (f7 == C_STATUS);
     wire        cmd_job    = cmd_npu && (f7 == C_LOAD_A || f7 == C_LOAD_B || f7 == C_LOAD_Q ||
@@ -523,7 +525,7 @@ module NPU (
             out_zp_r    <= 8'sd0;
             act_min_r   <= -8'sd128;
             act_max_r   <= 8'sd127;
-            q_uni_r     <= 1'b0;
+            q_ok_r      <= 1'b0;
             zp_en_r     <= 1'b0;
             q_bias_r    <= 1'b0;
             mult_r      <= 32'sd0;
@@ -561,7 +563,7 @@ module NPU (
                     out_zp_r  <= c_rs1[7:0];
                     act_min_r <= c_rs1[15:8];
                     act_max_r <= c_rs1[23:16];
-                    q_uni_r   <= c_rs2[0];
+                    q_ok_r    <= c_rs2[0];
                     zp_en_r   <= c_rs2[1];
                     q_bias_r  <= c_rs2[2];
                 end
@@ -697,8 +699,8 @@ module NPU (
                 j_mode     = LD_Q;
                 j_rows     = n_r;
                 j_rows_pad = n_r;
-                j_len      = c_rs2[1] ? 12'd4 : 12'd16;   // bias only / record
-                j_groups   = c_rs2[1] ? 10'd1 : 10'd4;
+                j_len      = 12'd4;                 // one int32 bias per channel
+                j_groups   = 10'd1;
                 j_stride   = 24'd0;
             end
             C_RUN: begin                        // the C range: M rows of N
@@ -760,7 +762,7 @@ module NPU (
     wire [15:0]  b_wbe;
     wire [511:0] b_wdata;
     wire [10:0]  q_waddr;
-    wire [69:0]  q_wdata;
+    wire [31:0]  q_wdata;
     wire [6:0]   ct_waddr;
     wire [127:0] ct_wdata;
     wire [9:0]   r_waddr;
@@ -1060,7 +1062,6 @@ module NPU (
         .cfg_out_zp         (out_zp_r),
         .cfg_act_min        (act_min_r),
         .cfg_act_max        (act_max_r),
-        .cfg_q_uni          (q_uni_r),
         .cfg_q_bias         (q_bias_r),
         .cfg_mult           (mult_r),
         .cfg_shift          (shift_r),
@@ -1428,7 +1429,10 @@ module NPU (
     wire rbank_bad = (m_r > 10'd512) &&
                      (((job_r == C_LOAD_A) && !c_rs2[1] && c_rs2[3]) || ((job_r == C_RUN) && c_rs2[8]));
     wire run_toa_bad = (job_r == C_RUN) && c_rs2[10] && (c_rs2[4] || !c_rs2[2]);
-    wire prep_bad = ew_job ? !ew_ok_r : run_toa_bad ||
+    // per-channel quantization is gone: LOAD_Q records, or a drain after a
+    // SET_QUANT without rs2[0]
+    wire q_bad = ((job_r == C_LOAD_Q) && !c_rs2[1]) || ((job_r == C_RUN) && c_rs2[2] && !q_ok_r);
+    wire prep_bad = ew_job ? !ew_ok_r : run_toa_bad || q_bad ||
                     ((!is_cache && !is_sync && !shape_ok_r) || (run_db_now && !half_ok_r) || rbank_bad);
     // ---------------- resource table (S_PREP hold) ----------------
     // A job may start while background work runs (an async load, a drain
@@ -1997,6 +2001,8 @@ module NPU (
             result = sh_ok ? 32'd0 : NPU_ERR;
         else if (cmd_ewshape)
             result = ew_sh_ok ? 32'd0 : NPU_ERR;
+        else if (cmd_quant)
+            result = c_rs2[0] ? 32'd0 : NPU_ERR;
         else if (cmd_perf)
             result = pc_r[c_rs1[3:0]];
         else if (cmd_status)                    // background work, at once

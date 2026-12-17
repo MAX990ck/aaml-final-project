@@ -23,9 +23,9 @@ uint32_t xb_ = 0, xr_ = 0, xc_ = 0, yb_ = 0, yr_ = 0, yc_ = 0, yp_ = 0;
 long g_cmds = 0, g_toa = 0, g_runs = 0;
 // GEMM state
 int8_t Bb[2][2048 * 2048];     // bank: B[k][n] at k * 2048 + n
-int32_t qb_[2048], qm_[2048], qs_[2048];
+int32_t qb_[2048];             // Q: biases only
 int32_t out_zp_ = 0, act_min_ = -128, act_max_ = 127, mult_ = 0, shift_ = 0, oa_ = 0, ob_ = 0;
-bool q_uni_ = false, zp_en_ = false, q_bias_ = false;
+bool q_ok_ = false, zp_en_ = false, q_bias_ = false;
 int32_t Cacc[1024][2048];      // C buffer, for a K split over RUNs (no zero-point terms)
 
 // ARITH / softmax lane tables (LUT words 0..1023): two sets (LOAD_A to the
@@ -181,7 +181,8 @@ uint32_t Npu(uint32_t f7, uintptr_t rs1, uintptr_t rs2) {
     case 0x01:
       out_zp_ = (int8_t)(rs1 & 0xff); act_min_ = (int8_t)((rs1 >> 8) & 0xff);
       act_max_ = (int8_t)((rs1 >> 16) & 0xff);
-      q_uni_ = rs2 & 1; zp_en_ = (rs2 >> 1) & 1; q_bias_ = (rs2 >> 2) & 1; return 0;
+      q_ok_ = rs2 & 1; zp_en_ = (rs2 >> 1) & 1; q_bias_ = (rs2 >> 2) & 1;
+      return q_ok_ ? 0 : kErr;                     // per-tensor only
     case 0x02: mult_ = (int32_t)rs1; shift_ = (int32_t)(int8_t)((rs2 & 0x3f) << 2) >> 2; return 0;
     case 0x03: oa_ = (int32_t)(int16_t)((rs1 & 0x3ff) << 6) >> 6; ob_ = (int32_t)(int16_t)((rs2 & 0x3ff) << 6) >> 6; return 0;
     case 0x04: return 0;
@@ -202,16 +203,15 @@ uint32_t Npu(uint32_t f7, uintptr_t rs1, uintptr_t rs2) {
     }
     case 0x12: {                                     // LOAD_Q
       const int32_t* src = reinterpret_cast<const int32_t*>(rs1);
-      for (uint32_t n = 0; n < n_; ++n) {
-        if (rs2 & 2) { qb_[n] = src[n]; }
-        else { qb_[n] = src[4 * n]; qm_[n] = src[4 * n + 1]; qs_[n] = src[4 * n + 2]; }
-      }
+      if (!(rs2 & 2)) return kErr;                   // per-channel records: refused
+      for (uint32_t n = 0; n < n_; ++n) qb_[n] = src[n];
       return 0;
     }
     case 0x13: {                                     // RUN
       ++g_runs;
       const bool init = (rs2 >> 1) & 1, drain = (rs2 >> 2) & 1;
       if (!(init && drain) && zp_en_) return kErr;   // CT / R hold one K tile's terms only
+      if (drain && !q_ok_) return kErr;              // per-channel quantization: refused
       // NPU_FAIL_KSPLIT=<n>: the n-th RUN that drains a split K fails (fallback test)
       if (drain && !init) {
         static const char* f = getenv("NPU_FAIL_KSPLIT");
@@ -237,8 +237,7 @@ uint32_t Npu(uint32_t f7, uintptr_t rs1, uintptr_t rs2) {
           Cacc[m][n] = acc;
           if (!drain) continue;
           if (q_bias_) acc += qb_[n];
-          const int32_t mu = q_uni_ ? mult_ : qm_[n], sh = q_uni_ ? shift_ : qs_[n];
-          int32_t o = tflite::MultiplyByQuantizedMultiplier(acc, mu, sh) + out_zp_;
+          int32_t o = tflite::MultiplyByQuantizedMultiplier(acc, mult_, shift_) + out_zp_;
           o = o < act_min_ ? act_min_ : (o > act_max_ ? act_max_ : o);
           if (toa) crow[n] = (int8_t)o;
           else c[(uintptr_t)m * cs + n] = (int8_t)o;
