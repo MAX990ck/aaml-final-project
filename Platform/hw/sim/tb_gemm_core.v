@@ -7,7 +7,7 @@
 // out_ready is random (about 70%) to exercise the FIFO credits.
 //
 //   cd Platform/hw && iverilog -g2012 -s tb_gemm_core -o /tmp/tb_gemm_core sim/tb_gemm_core.v \
-//     srcs/NPU_GemmCore.v srcs/NPU_GemmSeq.v srcs/NPU_PEArray.v srcs/NPU_PE.v srcs/NPU_PPU.v
+//     srcs/NPU_*.v
 //   vvp -n /tmp/tb_gemm_core +vec=sim/vectors/gemm_vectors.txt
 //////////////////////////////////////////////////////////////////////////////////
 module tb_gemm_core #(parameter ROWS = 16);

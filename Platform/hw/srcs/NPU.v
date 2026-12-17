@@ -19,7 +19,7 @@
 //   +-- NPU_RowTerm             u_rt      row terms / row sums of an EW_RUN to A
 //   +-- NPU_GemmCore            u_core    A / B / C / Q / CT / R buffers,
 //   |   |                                 ROWS x 16 WS array (pack2), 4 PPU
-//   |   +-- NPU_GemmSeq, NPU_PEArray (NPU_PE), NPU_PPU
+//   |   +-- NPU_ABuf, NPU_GemmSeq, NPU_PEArray (NPU_PE), NPU_PPU
 //   +-- NPU_TileReader          u_rd      2-D read DMA -> 4-byte groups
 //   +-- NPU_TileLoader          u_ld      groups -> buffers, zero-point sums
 //   +-- NPU_OutWriter           u_ow      GemmCore result rows

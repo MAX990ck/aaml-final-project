@@ -11,10 +11,7 @@
 //   - command results, a refused shape, no AXI traffic during coherence
 //
 //   cd Platform/hw && iverilog -g2012 -s tb_npu -o /tmp/tb_npu sim/tb_npu.v \
-//     sim/axi_mem_model.v srcs/NPU.v srcs/NPU_GemmCore.v srcs/NPU_GemmSeq.v \
-//     srcs/NPU_PEArray.v srcs/NPU_PE.v srcs/NPU_PPU.v srcs/NPU_TileReader.v \
-//     srcs/NPU_TileLoader.v srcs/NPU_OutWriter.v srcs/NPU_VectorWriter.v \
-//     srcs/NPU_CohMaint.v srcs/AXI4_Master_Interface.v
+//     sim/axi_mem_model.v srcs/NPU*.v srcs/AXI4_Master_Interface.v
 //   vvp -n /tmp/tb_npu +vec=sim/vectors/npu_vectors.txt
 //////////////////////////////////////////////////////////////////////////////////
 module tb_npu;
