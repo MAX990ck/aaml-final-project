@@ -84,7 +84,8 @@
 //                  column terms of this load, see RUN)
 //   12 LOAD_Q      rs1 = N int32 biases, rs2[1] = 1 (0, per-channel
 //                  records, is refused: NPU_ERR); mult / shift from SET_MULT;
-//                  rs2[3] = Q half (N <= 1024 for half 1)
+//                  rs2[3] = Q half (half 1: N <= 1024, else NPU_ERR; with
+//                  N > 1024 half 0 spans both)
 //   13 RUN         rs1 = C[0][0] (M rows of N int8); rs2[1] = first K tile
 //                  (C = A * B), rs2[2] = last K tile (requantize and write
 //                  C), rs2[3] = B bank, rs2[6] = CT slot bit 1, rs2[5] = Q
@@ -1343,7 +1344,11 @@ module NPU (
     // per-channel quantization is gone: LOAD_Q records, or a drain after a
     // SET_QUANT without rs2[0]
     wire q_bad = ((job_r == C_LOAD_Q) && !c_rs2[1]) || ((job_r == C_RUN) && c_rs2[2] && !q_ok_r);
-    wire prep_bad = ew_job ? !ew_ok_r : run_toa_bad || q_bad ||
+    // Q half h holds channels 1024 h ..: half 1 takes N <= 1024 (LOAD_Q, and a
+    // drain that reads it); with N > 1024 half 0 spans both halves
+    wire q_big   = (n_r > 12'd1024);
+    wire qhalf_bad = q_big && (((job_r == C_LOAD_Q) && c_rs2[3]) || ((job_r == C_RUN) && c_rs2[2] && c_rs2[5]));
+    wire prep_bad = ew_job ? !ew_ok_r : run_toa_bad || q_bad || qhalf_bad ||
                     ((!is_cache && !is_sync && !shape_ok_r) || (run_db_now && !half_ok_r) || rbank_bad);
     // ---------------- resource table (S_PREP hold) ----------------
     // A job may start while background work runs (an async load, a drain
@@ -1385,6 +1390,7 @@ module NPU (
             C_LOAD_Q: begin
                 j_ex[RS_LDR]           = 1'b1;
                 j_wr[RS_QH + c_rs2[3]] = 1'b1;
+                if (q_big) j_wr[RS_QH + 1] = 1'b1;
             end
             C_RUN: begin
                 j_ex[RS_CORE]          = 1'b1;
@@ -1398,6 +1404,7 @@ module NPU (
                 end
                 if (c_rs2[2]) begin                  // its drain reads Q, CT, R
                     j_rd[RS_QH + c_rs2[5]]             = 1'b1;
+                    if (q_big) j_rd[RS_QH + 1]         = 1'b1;
                     j_rd[RS_CT + {c_rs2[6], c_rs2[3]}] = 1'b1;
                     j_rd[RS_RB + c_rs2[8]]             = 1'b1;
                     if (m_big) j_rd[RS_RB + 1]         = 1'b1;

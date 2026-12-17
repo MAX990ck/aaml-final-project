@@ -327,6 +327,16 @@ module tb_npu;
     cmd_ok(7'h01, 32'h007f_8000, 32'd1, t_set);
     $display("per-channel refused: 4 checks, %0d errors so far", errors);
 
+    // Q half 1 holds N <= 1024: with N = 1040 LOAD_Q and a drain RUN on half 1
+    // are refused, LOAD_Q on half 0 (both halves) is taken
+    cmd_ok(7'h00, 32'd1, (32'd1040 << 16) | 32'd16, t_set);
+    cmd(3'd1, 7'h12, BASE + Q_AT, 32'h0a, res, t_set);
+    if (res !== ERR) begin errors = errors + 1; $display("ERROR: LOAD_Q N 1040 to half 1: %h", res); end
+    cmd(3'd1, 7'h13, BASE + C_AT, 32'h26, res, t_run);
+    if (res !== ERR) begin errors = errors + 1; $display("ERROR: RUN N 1040 on Q half 1: %h", res); end
+    cmd_ok(7'h12, BASE + Q_AT, 32'h02, t_set);
+    $display("Q half: 3 checks, %0d errors so far", errors);
+
     $display("tb_npu: %0d cases, coherence lines %0d, model errors %0d, errors %0d -> %s",
              ncases, coh_lines, u_mem.errors, errors,
              (errors == 0 && u_mem.errors == 0) ? "PASS" : "FAIL");
