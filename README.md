@@ -301,6 +301,8 @@ LayerNorm 排程：原本的排程已經是最好的，所以預設值不變。
 `NPU.v`：佇列深度改為 8 筆（`QB = 3`），減少 NPU 的邏輯，讓 placement 改變。
 
 **效果**
-RTL 重放：FFN Up → Down 的 cycles 和 16 筆完全相同（1,092,040 / 1,228,616）。17 個 LN 加上後面的 FC，每筆多 256–496 cycles，可以忽略。`tb_npu`、`tb_npu_ew`、FFN 重放、錯誤注入全部通過。WNS 要上板 implementation 後確認。
+RTL 重放：FFN Up → Down 的 cycles 和 16 筆完全相同（1,092,040 / 1,228,616）。17 個 LN 加上後面的 FC，每筆多 256–496 cycles，可以忽略。`tb_npu`、`tb_npu_ew`、FFN 重放、錯誤注入全部通過。
+
+post-route WNS +0.157 ns（0 個違例，WHS +0.011 ns）；CPU 那條路徑變成 +0.295 ns。上板 5 筆公開測資全部 PASS，總時間 1038 ms（67,502,694 cycles）。
 
 上一節的背景 RUN 和略過 clean A 已上板（搭配 16 筆、2 bit 錯誤碼的 bitstream）：5 筆 1038 ms（67.50 M cycles），5/5 PASS，但該 bitstream 的 WNS 是 −0.064 ns，不能使用。
