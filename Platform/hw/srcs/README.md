@@ -22,6 +22,7 @@ NPU.v                         指令 decode、設定暫存器、top FSM（IDLE/P
 ├── NPU_WriteArb.v            兩個 OutWriter 輪流用一個 VectorWriter（一次一列），write response 依 burst 順序分回
 │   └── NPU_VectorWriter.v    任意對齊、WSTRB、burst 分段
 ├── NPU_EwCore.v              elementwise / row 引擎：COPY、RSUM、softmax STAT / OUT、ARITH（ADD / MUL / SQD）→ 輸出 FIFO
+│   ├── NPU_EwLane.v          8 條 ARITH lane 之一（lane 0..3 兼 softmax）：H0 / H1 表、combine、8 層 threshold 搜尋
 │   └── NPU_SmRecip.v         softmax 每列倒數：GetReciprocal（gemmlowp 牛頓法）同一套 int32 步驟，31 cycles
 ├── NPU_CohMaint.v            一段位址 → D-cache clean / flush（16 條 line 以上改用 set walk）
 ├── NPU_Perf.v                16 個 PERF 計數器

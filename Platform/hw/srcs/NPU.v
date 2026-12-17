@@ -27,6 +27,7 @@
 //   +-- NPU_WriteArb            u_wa      the two writers' rows -> NPU_VectorWriter
 //   |   +-- NPU_VectorWriter    u_vw      write bursts, any alignment
 //   +-- NPU_EwCore              u_ew      elementwise table lookup (EW_RUN)
+//   |   +-- NPU_EwLane x 8, NPU_SmRecip
 //   +-- NPU_CohMaint            u_coh     D-cache range clean / flush
 //   +-- NPU_Perf                u_pc      PERF counters
 //   +-- AXI4_Master_Interface   u_axi     the only AXI master

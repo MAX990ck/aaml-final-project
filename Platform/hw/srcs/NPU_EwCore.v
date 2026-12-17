@@ -40,8 +40,8 @@
 //
 //   A buffer --(X word, Y word per 16-column group)--> group slot
 //     COPY: the X word, 4 bytes / cycle;  RSUM / STAT pass 0: 16 bytes / cycle
-//     ARITH: 8 lanes, H0 / H1 (LUTRAM) --> combine --> 8-level threshold
-//            search (one LUTRAM level per stage) --> 8 bytes / cycle
+//     ARITH: 8 lanes (NPU_EwLane), H0 / H1 (block RAM) --> combine -->
+//            8-level threshold search (one level per stage) --> 8 bytes / cycle
 //     STAT pass 1 / OUT: lanes 0..3, H1 = acc / H0 = exp0 at mx - x
 //            --> STAT: row sum; OUT: SRDHM / RDivByPOT --> 4 bytes / cycle
 //     STAT row sum --> NPU_SmRecip --> row parameters (LUTRAM, by row)
@@ -680,9 +680,7 @@ module NPU_EwCore #(
 
   // ---------------- ARITH: tables, combine, threshold search ----------------
   // parameter words (table writes): 0..255 H0, 256..511 H1, 512..766 t[0..254]
-  // t is stored as a search tree, one RAM per level and lane (levels 6, 7:
-  // block RAM; the rest LUTRAM): t[j] with
-  // p = j + 1 = (2n + 1) * 2^(7 - s) sits at level s, node n.
+  // (t as a search tree, one RAM per level and lane: NPU_EwLane)
   wire        par_we  = lut_we && (lut_waddr[13:10] == 4'd0);
   wire        h0_we   = par_we && (lut_waddr[9:8] == 2'd0);
   wire        h1_we   = par_we && (lut_waddr[9:8] == 2'd1);
@@ -716,117 +714,45 @@ module NPU_EwCore #(
     sp1_r      <= $signed(sm_acc[95:64]) + $signed(sm_acc[127:96]);
   end
 
-  genvar ln, lv;
+  // the 8 lanes (lanes 0..3: softmax too)
+  genvar ln;
   generate
     for (ln = 0; ln < 8; ln = ln + 1) begin : g_ar
-      // ---- tables of this lane (copies: 8 reads per cycle in all) ----
-      // two sets (ping-pong: the next job's table loads while this job
-      // reads the other set); 256 x 32 per set, both in one RAMB18
-      reg  [31:0] h0 [0:511];
-      reg  [31:0] h1 [0:511];
-      always @(posedge clk) begin
-        if (h0_we) h0[{lut_wset, lut_waddr[7:0]}] <= lut_wdata;
-        if (h1_we) h1[{lut_wset, lut_waddr[7:0]}] <= lut_wdata;
-      end
-
-      // ---- stage 1: table reads ----
-      wire [3:0]  e  = (md_ar ? ar_byte : sm_byte) + ln;
-      wire [7:0]  xb = xc_r ? cx_r[8*e +: 8] : cx_r[7:0];
-      wire [7:0]  yb = yc_r ? cy_r[8*e +: 8] : cy_r[7:0];
-      wire [7:0]  kl = sm_kb - xb;              // softmax: mx - x, 0 .. 255
-      wire [7:0]  ix = md_ar ? (xb ^ 8'h80) : kl;   // ARITH index: the byte + 128
-      wire [7:0]  iy = md_ar ? (yb ^ 8'h80) : kl;
-      reg  signed [31:0] hx_r, hy_r;
-      reg         lok_r;                        // column valid (STAT sum)
-      always @(posedge clk) begin
-        hx_r  <= h0[{tset_r, ix}];
-        hy_r  <= h1[{tset_r, iy}];
-        lok_r <= col_ok[e];
-      end
-
-      // ---- softmax (lanes 0..3) ----
+      wire [31:0] lane_acc;
+      wire [7:0]  lane_sm;
+      NPU_EwLane #(.LN (ln)) u_lane (
+        .clk       (clk),
+        .h0_we     (h0_we),
+        .h1_we     (h1_we),
+        .th_we     (th_we),
+        .th_p      (th_p),
+        .lut_waddr (lut_waddr[7:0]),
+        .lut_wdata (lut_wdata),
+        .lut_wset  (lut_wset),
+        .tset      (tset_r),
+        .md_ar     (md_ar),
+        .ar_mul    (ar_mul),
+        .ar_sqd    (ar_sqd),
+        .ar_byte   (ar_byte),
+        .sm_byte   (sm_byte),
+        .cx_r      (cx_r),
+        .cy_r      (cy_r),
+        .xc_r      (xc_r),
+        .yc_r      (yc_r),
+        .col_ok    (col_ok),
+        .sm_kb     (sm_kb),
+        .sm_sc_r   (sm_sc_r),
+        .sm_sh     (sm_sh_r[3]),
+        .thr_go    (thr_go),
+        .thr_val   (thr_val),
+        .ar_result (ar_word[8*ln +: 8]),
+        .sm_acc    (lane_acc),
+        .sm_result (lane_sm)
+      );
       if (ln < 4) begin : g_sm
-      assign sm_acc[32*ln +: 32] = lok_r ? hy_r : 32'd0;
-      wire [31:0] hxu = hx_r;                   // exp0 >= 0
-      (* use_dsp = "yes" *) reg [63:0] spm_r;   // stage 2: scale e
-      reg  [63:0] spr_r;                        // stage 3
-      reg  [31:0] shm_r;                        // stage 4: SRDHM
-      reg  [31:0] sdv_r;                        // stage 5: RoundingDivideByPOT
-      wire [63:0] shm_w = (spr_r + 64'd1073741824) >> 31;
-      wire [31:0] smask = (32'd1 << sm_sh_r[3]) - 32'd1;
-      always @(posedge clk) begin
-        spm_r <= hxu * sm_sc_r;
-        spr_r <= spm_r;
-        shm_r <= shm_w[31:0];
-        sdv_r <= (shm_r >> sm_sh_r[3]) + (((shm_r & smask) > (smask >> 1)) ? 32'd1 : 32'd0);
+        assign sm_acc[32*ln +: 32] = lane_acc;
+        assign sm_word[8*ln +: 8]  = lane_sm;
       end
-      assign sm_word[8*ln +: 8] = (sdv_r > 32'd255) ? 8'h7f : (sdv_r[7:0] - 8'd128);
-      end
-
-      // ---- stages 2..4: combine (ADD: sum; MUL / SQD: one DSP product) ----
-      reg  signed [31:0] sum_r, sum2_r, v_r;
-      reg  signed [17:0] fa_r, fb_r;
-      (* use_dsp = "yes" *) reg signed [35:0] pm_r;
-      wire signed [31:0] dif = hx_r - hy_r;
-      always @(posedge clk) begin
-        sum_r  <= hx_r + hy_r;
-        fa_r   <= ar_mul ? hx_r[17:0] : dif[17:0];
-        fb_r   <= ar_mul ? hy_r[17:0] : dif[17:0];
-        pm_r   <= fa_r * fb_r;
-        sum2_r <= sum_r;
-        v_r    <= (ln == 0 && thr_go) ? thr_val :
-                  (ar_mul || ar_sqd) ? pm_r[31:0] : sum2_r;
-      end
-
-      // ---- stages 5..12: one tree level per stage ----
-      // levels 0..5 in LUTRAM (read in their stage); levels 6 and 7 (128 /
-      // 256 words, most of the LUTRAM) in a block RAM each, read one stage
-      // early: the address is the stage before's next node bits (snx), the
-      // registered output lines up with v_s / n_s like a LUTRAM read
-      wire signed [31:0] sv  [0:8];             // value at level s
-      wire [7:0]         sn  [0:8];             // node bits so far (low s bits)
-      wire [7:0]         snx [0:7];             // level s's next node bits (n_s input)
-      assign sv[0] = v_r;
-      assign sn[0] = 8'd0;
-      for (lv = 0; lv < 8; lv = lv + 1) begin : g_lv
-        // p = (2n + 1) * 2^(7 - lv): low 7 - lv bits zero, bit 7 - lv set
-        wire        lv_we = th_we &&
-                            ((th_p & ((8'd1 << (8 - lv)) - 8'd1)) == (8'd1 << (7 - lv)));
-        wire [31:0] node;
-        if (lv == 0) begin : g_root
-          reg [31:0] tl [0:1];                  // t[127] of each set
-          always @(posedge clk) if (lv_we) tl[lut_wset] <= lut_wdata;
-          assign node = tl[tset_r];
-        end
-        else if (lv < 6) begin : g_nodes
-          reg [31:0] tl [0:(2<<lv)-1];          // level lv nodes of each set
-          wire [7:0]  wn = th_p >> (8 - lv);
-          always @(posedge clk) if (lv_we) tl[{lut_wset, wn[lv-1:0]}] <= lut_wdata;
-          assign node = tl[{tset_r, sn[lv][lv-1:0]}];
-        end
-        else begin : g_bram
-          (* ram_style = "block" *) reg [31:0] tl [0:(2<<lv)-1];
-          reg  [31:0] tq_r;                     // node of the next stage's element
-          wire [7:0]  wn = th_p >> (8 - lv);
-          always @(posedge clk) begin
-            if (lv_we) tl[{lut_wset, wn[lv-1:0]}] <= lut_wdata;
-            tq_r <= tl[{tset_r, snx[lv-1][lv-1:0]}];
-          end
-          assign node = tq_r;
-        end
-        reg  signed [31:0] v_s;
-        reg  [7:0]         n_s;
-        assign snx[lv] = {sn[lv][6:0], (sv[lv] >= $signed(node))};
-        always @(posedge clk) begin
-          v_s <= sv[lv];
-          n_s <= snx[lv];
-        end
-        assign sv[lv+1] = v_s;
-        assign sn[lv+1] = n_s;
-      end
-
-      // count of thresholds <= v, as int8: count - 128
-      assign ar_word[8*ln +: 8] = sn[8] ^ 8'h80;
     end
   endgenerate
 
