@@ -11,7 +11,7 @@
 // (npu::GemmKSplit) the loads run beside the compute and the weights are read
 // once. Both operands must be dense per K chunk, or their short rows cost
 // more than the split saves:
-//   - weights: copied once, in Prepare, to tiles of 128 x 256
+//   - weights: copied once, in Prepare, to tiles of NPU_KS_N x NPU_KS_K
 //   - input: the FULLY_CONNECTED before it writes it that way (its C layout,
 //     GemmJob::c_split); nobody else may read that tensor
 // The zero-point term oa * sum(weights of the row) goes into the bias copy.

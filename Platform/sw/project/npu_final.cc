@@ -52,7 +52,7 @@ bool TilePlan(const GemmJob& j, int nj, int* mt, int* nt, bool* behind) {
   const int kb = CeilDiv(j.K, 16);
   const int mt_max = Min(Min(j.M, NPU_MAX_M), NPU_A_WORDS / kb);
   if (mt_max < 1) return false;
-  int nb_max = Min(NPU_B_BLOCKS / kb, NPU_C_WORDS / mt_max);
+  int nb_max = Min(NPU_B_BLOCKS / kb, NPU_TILE_C_WORDS / mt_max);
   if (zp) nb_max = Min(nb_max, NPU_ZP_MAX_N / 16);
   if (j.c_split != 0 && (j.c_split % 16 != 0 || j.N % j.c_split != 0)) return false;
   auto nt_for = [&](int nb) {
@@ -65,7 +65,7 @@ bool TilePlan(const GemmJob& j, int nj, int* mt, int* nt, bool* behind) {
   };
   if (nb_max < 1) return false;
   int nt_max = nt_for(nb_max);
-  const int nb_db = Min(Min(nb_max, (NPU_C_WORDS / 2) / mt_max), 64);
+  const int nb_db = Min(Min(nb_max, (NPU_TILE_C_WORDS / 2) / mt_max), 64);
   const bool bh = nb_db >= 1 && nj * CeilDiv(j.M, mt_max) * CeilDiv(j.N, nt_max) >= 2;
   if (bh) nt_max = nt_for(nb_db);
   if (nt_max < 1) return false;
@@ -124,8 +124,8 @@ namespace {
 
 // K split, A ping-pong. Per N group: C (M x NPU_KS_N int32) accumulates over
 // the K chunks, the last one drains. The chunks go 0 .. n-1 in one group and
-// n-1 .. 0 in the next, and chunk k sits in A region k % 4, so the chunks
-// around a turn are not read again. While step g computes in the background,
+// n-1 .. 0 in the next, and chunk k sits in A region k % NPU_KS_REGIONS, so
+// the chunks around a turn are not read again. While step g computes in the background,
 // B of step g + 1 and A of step g + 2 load beside it. The zero-point terms
 // cannot be used (CT / R hold one K tile): ob = 0, and oa * sum(B) is in the
 // bias. On an NPU without NPU_RUN_BG for a RUN without a drain the result is
@@ -276,7 +276,7 @@ bool GemmBatch(const GemmJob* js, int nj) {
   const int kb = CeilDiv(j.K, 16);
   const int mt_max = Min(Min(j.M, NPU_MAX_M), NPU_A_WORDS / kb);
   if (mt_max < 1) return false;
-  int nb_max = Min(NPU_B_BLOCKS / kb, NPU_C_WORDS / mt_max);
+  int nb_max = Min(NPU_B_BLOCKS / kb, NPU_TILE_C_WORDS / mt_max);
   if (zp) nb_max = Min(nb_max, NPU_ZP_MAX_N / 16);
   if (j.c_split != 0 && (j.c_split % 16 != 0 || j.N % j.c_split != 0)) return false;
   // N tile width for at most nb column blocks (inside one c_split block: a
@@ -295,7 +295,7 @@ bool GemmBatch(const GemmJob* js, int nj) {
   // all jobs), tiles of half a C (M * NB <= 512, NB <= 64): the drain of
   // tile g runs while tile g + 1 loads and streams, across jobs too. One
   // full-C tile in all stays one plain RUN.
-  const int nb_db = Min(Min(nb_max, (NPU_C_WORDS / 2) / mt_max), 64);
+  const int nb_db = Min(Min(nb_max, (NPU_TILE_C_WORDS / 2) / mt_max), 64);
   const bool behind = nb_db >= 1 && nj * CeilDiv(j.M, mt_max) * CeilDiv(j.N, nt_max) >= 2;
   if (behind) nt_max = nt_for(nb_db);
   if (nt_max < 1) return false;

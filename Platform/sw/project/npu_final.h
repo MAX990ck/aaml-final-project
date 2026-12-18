@@ -144,7 +144,8 @@
 #define NPU_MAX_KN 2048
 #define NPU_A_WORDS 8192     // M * ceil(K / 16)
 #define NPU_B_BLOCKS 128     // ceil(N / 16) * ceil(K / 16)
-#define NPU_C_WORDS 1024     // M * ceil(N / 16)
+#define NPU_C_WORDS 2048     // M * ceil(N / 16)
+#define NPU_TILE_C_WORDS 1024  // what TilePlan / GemmBatch tile for (of NPU_C_WORDS)
 #define NPU_ZP_MAX_N 512     // column-term buffer
 
 // Host model command trace around one call of a fused kernel (kind "LN",
@@ -326,10 +327,11 @@ struct GemmJob {
   bool ksplit = false;
 };
 
-// K split tiles: one B bank (128 blocks), a quarter of A (M <= 128)
-#define NPU_KS_K 256
-#define NPU_KS_N 128
-#define NPU_KS_REGIONS 4
+// K split tiles: one B bank (128 blocks), an eighth of A (M <= 128), C of
+// M x 256 (M * 16 <= NPU_C_WORDS)
+#define NPU_KS_K 128
+#define NPU_KS_N 256
+#define NPU_KS_REGIONS 8
 #define NPU_KS_PARTS 4      // A chunk loads in row parts (GemmKSplit)
 #define NPU_KS_LOOK 3       // parts of later chunks loaded per step
 // The shape and zero points allow the K split, and without it A would not
