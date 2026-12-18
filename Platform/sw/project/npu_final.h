@@ -63,6 +63,7 @@
 #define NPU_Q_HALF(h) ((uint32_t)(h) << 3)    // LOAD_Q: Q half
 #define NPU_RUN_WAIT (1u << 7)                // RUN behind: complete once its own drain is out
 #define NPU_RUN_RBANK(b) ((uint32_t)(b) << 8) // RUN: R bank of its drain (bank 1: M <= 512)
+#define NPU_RUN_CHALF (1u << 11)              // RUN (not behind, not to A): C half NPU_RUN_HALF only
 #define NPU_RUN_TOA (1u << 10)                // RUN (not behind): C rows to the A buffer,
                                               // rs1 = row step << 16 | first word (as EW_RUN)
 #define NPU_RUN_ABASE(w) ((uint32_t)(w) << 16) // RUN: A word of A[0][0] (default 0)
@@ -327,11 +328,12 @@ struct GemmJob {
   bool ksplit = false;
 };
 
-// K split tiles: one B bank (128 blocks), an eighth of A (M <= 128), C of
-// M x 256 (M * 16 <= NPU_C_WORDS)
-#define NPU_KS_K 128
-#define NPU_KS_N 256
-#define NPU_KS_REGIONS 8
+// K split tiles: one B bank (128 blocks), a quarter of A (M <= 128); NPU_KS_G
+// N groups accumulate at once, one per C half (NPU_RUN_CHALF: M * 8 <= 1024)
+#define NPU_KS_K 256
+#define NPU_KS_N 128
+#define NPU_KS_G 2
+#define NPU_KS_REGIONS 4
 #define NPU_KS_PARTS 4      // A chunk loads in row parts (GemmKSplit)
 #define NPU_KS_LOOK 3       // parts of later chunks loaded per step
 // The shape and zero points allow the K split, and without it A would not

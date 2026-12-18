@@ -115,17 +115,19 @@ uint32_t PrefetchNow(int bank, int ct) {
 }
 
 bool KSplitOk(int M, int K, int N, int32_t ob) {
-  return GemmSupported(M, K, N, true) && ob == 0 && K % NPU_KS_K == 0 && N % NPU_KS_N == 0 &&
-         M * (NPU_KS_K / 16) * NPU_KS_REGIONS <= NPU_A_WORDS &&
-         M * (NPU_KS_N / 16) <= NPU_C_WORDS && M * CeilDiv(K, 16) > NPU_A_WORDS;
+  return GemmSupported(M, K, N, true) && ob == 0 && K % NPU_KS_K == 0 &&
+         N % (NPU_KS_N * NPU_KS_G) == 0 && M * (NPU_KS_K / 16) * NPU_KS_REGIONS <= NPU_A_WORDS &&
+         M * (NPU_KS_N / 16) <= NPU_C_WORDS / 2 && M * CeilDiv(K, 16) > NPU_A_WORDS;
 }
 
 namespace {
 
-// K split, A ping-pong. Per N group: C (M x NPU_KS_N int32) accumulates over
-// the K chunks, the last one drains. The chunks go 0 .. n-1 in one group and
-// n-1 .. 0 in the next, and chunk k sits in A region k % NPU_KS_REGIONS, so
-// the chunks around a turn are not read again. While step g computes in the background,
+// K split, A ping-pong. NPU_KS_G N groups at once (a pass), group g of the
+// pass in C half g and Q half g (NPU_RUN_CHALF): per chunk one RUN for each,
+// so each A chunk is read once per pass. C (M x NPU_KS_N int32) accumulates
+// over the K chunks, the last one drains. The chunks go 0 .. n-1 in one pass
+// and n-1 .. 0 in the next, and chunk k sits in A region k % NPU_KS_REGIONS,
+// so the chunks around a turn are not read again. While step g computes in the background,
 // B of step g + 1 and A of step g + 2 load beside it. The zero-point terms
 // cannot be used (CT / R hold one K tile): ob = 0, and oa * sum(B) is in the
 // bias. On an NPU without NPU_RUN_BG for a RUN without a drain the result is
@@ -139,12 +141,16 @@ bool GemmKSplit(const GemmJob& j) {
   if (j.coh_c) CacheFlush(j.c, (uint32_t)((j.M - 1) * j.ldc + j.N));
   QBegin();                                      // queued up to the QEnd below
 
-  struct Step { int n, k, chunk; };              // N group, position in it, K chunk
+  struct Step { int n, k, chunk, g; };           // pass, position in it, K chunk, group of the pass
   auto next = [&](Step s) -> Step {
-    if (++s.k == nk) { s.k = 0; ++s.n; }
+    if (++s.g == NPU_KS_G) {
+      s.g = 0;
+      if (++s.k == nk) { s.k = 0; ++s.n; }
+    }
     s.chunk = (s.n & 1) ? nk - 1 - s.k : s.k;
     return s;
   };
+  auto group = [&](const Step& s) { return s.n * NPU_KS_G + s.g; };
   // A regions: the chunk in each and its parts there (rows in NPU_KS_PARTS
   // parts: an async load of a part fits beside a step's B load)
   const int prow = CeilDiv(j.M, NPU_KS_PARTS);
@@ -186,7 +192,7 @@ bool GemmKSplit(const GemmJob& j) {
     return q;
   };
   auto load_b = [&](const Step& s, int bank, uint32_t fl) -> uint32_t {
-    return NPU_CMD(NPU_LOAD_B, (uintptr_t)(j.b + (s.n * nk + s.chunk) * (NPU_KS_N * NPU_KS_K)),
+    return NPU_CMD(NPU_LOAD_B, (uintptr_t)(j.b + (group(s) * nk + s.chunk) * (NPU_KS_N * NPU_KS_K)),
                    NPU_BANK(bank) | fl);
   };
 
@@ -201,16 +207,18 @@ bool GemmKSplit(const GemmJob& j) {
                     g_bload.nt == NPU_KS_N && !g_bload.kxn;
   int bank = bpre ? g_bload.bank : 0;
   if (bpre) ++g_bprefetch;
-  Step s = {0, 0, 0};
+  Step s = {0, 0, 0, 0};
   r |= load_a(s.chunk, -1, 0u);
   if (!bpre) r |= load_b(s, bank, 0u);
   for (int g = 0; g < steps && r == 0; ++g) {
     const Step s1 = next(s);
     const bool drain = s.k == nk - 1;
-    if (s.k == 0) r |= NPU_CMD(NPU_LOAD_Q, (uintptr_t)(j.bias + s.n * NPU_KS_N), NPU_Q_BIAS_ONLY);
+    if (s.k == 0)
+      r |= NPU_CMD(NPU_LOAD_Q, (uintptr_t)(j.bias + group(s) * NPU_KS_N),
+                   NPU_Q_BIAS_ONLY | NPU_Q_HALF(s.g));
     if (drain) {
       // this RUN waits for its drain: the next step's B loads beside it (its
-      // A chunk is the same one)
+      // A chunk is the same one: the other group's, or the next pass's first)
       if (g + 1 < steps) {
         r |= load_b(s1, bank ^ 1, NPU_B_ASYNC);
       }
@@ -219,9 +227,10 @@ bool GemmKSplit(const GemmJob& j) {
         r |= shape();
       }
     }
-    r |= NPU_CMD(NPU_RUN, (uintptr_t)(j.c + s.n * NPU_KS_N),
+    r |= NPU_CMD(NPU_RUN, (uintptr_t)(j.c + group(s) * NPU_KS_N),
                  (s.k == 0 ? NPU_RUN_INIT : 0u) | (drain ? NPU_RUN_DRAIN : NPU_RUN_BG) |
-                     NPU_BANK(bank) | NPU_RUN_ABASE((s.chunk % NPU_KS_REGIONS) * rw));
+                     NPU_BANK(bank) | NPU_RUN_CHALF | NPU_RUN_HALF(s.g) |
+                     NPU_RUN_ABASE((s.chunk % NPU_KS_REGIONS) * rw));
     if (!drain) {
       r |= load_b(s1, bank ^ 1, NPU_B_ASYNC);
       r |= load_parts(s1.chunk, nullptr);        // the next step's chunk, whole
