@@ -36,8 +36,8 @@
 //   Settings (complete at once, return 0 unless noted):
 //   00 SET_SHAPE   rs1 = M (1..1023), rs2 = {N[31:16], K[15:0]} (1..2048
 //                  each). KB = ceil(K / 16), NB = ceil(N / 16); the buffers
-//                  need M * KB <= 8192, NB * KB <= 128, M * NB <= 1024
-//                  (a RUN with drain behind: M * NB <= 512 and NB <= 64,
+//                  need M * KB <= 8192, NB * KB <= 128, M * NB <= 2048
+//                  (a RUN with drain behind: M * NB <= 1024 and NB <= 64,
 //                  else it returns NPU_ERR).
 //                  Returns 0, or NPU_ERR (then LOAD / RUN are refused).
 //   01 SET_QUANT   rs1 = {act_max[23:16], act_min[15:8], out_zp[7:0]},
@@ -103,7 +103,7 @@
 //                  command completes once the rows are streamed and the
 //                  drain is handed over (after the previous one is out);
 //                  the drain writes C on its own while the next jobs run.
-//                  Needs M * NB <= 512, NB <= 64 (C half rs2[5]). While a
+//                  Needs M * NB <= 1024, NB <= 64 (C half rs2[5]). While a
 //                  drain runs behind, only these jobs go on: RUN with
 //                  rs2[4] on the other half, LOAD_B into another CT
 //                  slot, LOAD_Q into the other Q half, LOAD_A (not async,
@@ -233,6 +233,8 @@
 //                      rs2[10] from them (LayerNorm MEAN without an A pass)
 //          2026-12-17  command queue (funct3 = 3, 16 deep, 8 since 2026-12-18) and QDRAIN: the CPU
 //                      issues the next commands while a job runs
+//          2026-12-18  C buffer of 2048 words (M * NB <= 2048; drain behind:
+//                      halves of 1024)
 //////////////////////////////////////////////////////////////////////////////////
 
 
@@ -337,6 +339,7 @@ module NPU (
     // walks k0 = 0, ROWS, .. over K padded to 16); PAIRS stays 8.
     localparam integer ROWS  = 20;                // K20: 20 (k) x 16 (n) array
     localparam integer PAIRS = 8;
+    localparam integer C_AW  = 11;               // C: 2048 words (two halves of 1024)
 
     localparam [6:0] C_SET_SHAPE  = 7'h00,
                      C_SET_QUANT  = 7'h01,
@@ -479,9 +482,9 @@ module NPU (
                          (sh_n >= 16'd1) && (sh_n <= 16'd2048) &&
                          (c_rs1[9:0] * sh_kb <= 23'd8192) &&
                          (sh_nb * sh_kb <= 26'd128) &&
-                         (c_rs1[9:0] * sh_nb <= 23'd1024);
-    // drain behind: C half of 512 words, Q half of 1024 channels
-    wire        sh_half = (c_rs1[9:0] * sh_nb <= 23'd512) && (sh_nb <= 13'd64);
+                         (c_rs1[9:0] * sh_nb <= (23'd1 << C_AW));
+    // drain behind: C half of 1024 words, Q half of 1024 channels
+    wire        sh_half = (c_rs1[9:0] * sh_nb <= (23'd1 << (C_AW - 1))) && (sh_nb <= 13'd64);
 
     // SET_EWSHAPE check
     wire        ew_sh_ok = (c_rs1 >= 32'd1) && (c_rs1 <= 32'd1023) &&
@@ -984,7 +987,8 @@ module NPU (
 
     NPU_GemmCore #(
         .ROWS               (ROWS),
-        .PAIRS              (PAIRS)
+        .PAIRS              (PAIRS),
+        .C_AW               (C_AW)
     ) u_core (
         // Global
         .clk                (clk),

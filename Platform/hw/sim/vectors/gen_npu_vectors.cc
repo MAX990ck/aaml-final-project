@@ -42,6 +42,8 @@ int main() {
       // BMM (type 1): attention shapes and odd ones, both rhs layouts
       {1, 125, 64, 125, 0, 0, 0, 0}, {1, 125, 125, 64, 1, 0, 0, 0}, {1, 13, 37, 29, 0, 0, 0, 0},
       {1, 13, 37, 29, 1, 0, 2, 3},   {1, 60, 16, 200, 0, 0, 0, 0},  {1, 9, 300, 18, 1, 0, 1, 1},
+      // M * NB = 2000 C words: past the first 1024
+      {0, 125, 128, 256, 0, 1, 0, 0},
   };
   const int ncases = (int)(sizeof(cases) / sizeof(cases[0]));
   std::mt19937 rng(11);

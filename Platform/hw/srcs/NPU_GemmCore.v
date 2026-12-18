@@ -26,8 +26,9 @@
 // Drain behind (cfg_db): the job ends when its rows are streamed and its
 // drain is handed over (hand); the drain then runs on its own, with the
 // requant params, C half, Q half and CT slot copied at the hand-over, while
-// the next job streams into the other C half (C is two 512-word memories:
-// a job with cfg_db uses half cfg_half only, M * NB <= 512, NB <= 64; Q
+// the next job streams into the other C half (C is two 2^(C_AW-1)-word
+// memories: a job with cfg_db uses half cfg_half only, M * NB <= 2^(C_AW-1),
+// NB <= 64; Q
 // half cfg_half: Q word + 256 * cfg_half). A hand-over waits until dr_free
 // (the consumer took the previous drain) and the output path is empty.
 //
@@ -90,7 +91,7 @@ module NPU_GemmCore #(
   parameter PSUM_W  = 21,                       // array partial sum width
   parameter A_AW    = 13,                       // A: 8192 x 128b = 128 KiB
   parameter B_AW    = 11,                       // B: 2048 x 128b = 32 KiB per bank
-  parameter C_AW    = 10,                       // C: 1024 x 16 x int32 = 64 KiB
+  parameter C_AW    = 11,                       // C: 2048 x 16 x int32 = 128 KiB
   parameter Q_AW    = 9,                        // Q: 512 x 4 channels
   parameter CT_AW   = 7,                        // CT: 128 x 4 channels per bank
   parameter M_W     = 10,
@@ -515,7 +516,7 @@ module NPU_GemmCore #(
 
   // ---------------- C buffer: 16 x int32 per word, two halves ----------------
   // Half = address bit C_AW-1, or the job's half with cfg_db (its addresses
-  // stay below 512). The stream reads / writes one half, a drain behind it
+  // stay below 2^(C_AW-1)). The stream reads / writes one half, a drain behind it
   // reads the other: one read and one write port per half.
   localparam CH_AW = C_AW - 1;
   reg  [COLS*32-1:0]   c_mem0 [0:(1<<CH_AW)-1];

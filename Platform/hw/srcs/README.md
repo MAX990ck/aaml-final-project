@@ -44,7 +44,7 @@ R[m]    = ob · Σk A[m][k]                 （A loader 算）
 
 所以 `Σ (A + oa)(B + ob) + bias` 和 TFLM 的 FullyConnected（per-tensor，input / filter offset）與 BatchMatMul 完全相同。
 
-Buffer（`NPU_GemmCore` 參數）：A 128 KiB（`M·ceil(K/16) ≤ 8192`）、B 32 KiB × 2 bank（每個 bank `ceil(N/16)·ceil(K/16) ≤ 128`；一個 bank 在算時，另一個可以同時載入下一個 tile）、C 64 KiB int32（`M·ceil(N/16) ≤ 1024`）、Q 2048 channel（只存 int32 bias）、CT 512 channel、R 1024 row。
+Buffer（`NPU_GemmCore` 參數）：A 128 KiB（`M·ceil(K/16) ≤ 8192`）、B 32 KiB × 2 bank（每個 bank `ceil(N/16)·ceil(K/16) ≤ 128`；一個 bank 在算時，另一個可以同時載入下一個 tile）、C 128 KiB int32（`M·ceil(N/16) ≤ 2048`；drain behind 只用一半，`≤ 1024`）、Q 2048 channel（只存 int32 bias）、CT 512 channel、R 1024 row。
 
 Elementwise / row 引擎（`NPU_EwCore`，SET_EWSHAPE `rs2[18:16]` 選模式）：
 

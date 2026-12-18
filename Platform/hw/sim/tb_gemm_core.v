@@ -92,7 +92,7 @@ module tb_gemm_core #(parameter ROWS = 16);
     .out_data    (out_data)
   );
 
-  localparam MAXM = 128, MAXK = 512, MAXN = 128;
+  localparam MAXM = 128, MAXK = 512, MAXN = 256;
   integer A [0:MAXM*MAXK-1];
   integer B [0:MAXK*MAXN-1];
   integer E [0:MAXM*MAXN-1];

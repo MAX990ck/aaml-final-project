@@ -287,17 +287,23 @@ module tb_npu;
       $display("case %0d %s M %0d K %0d N %0d %s: LOAD_A %0d, LOAD_B %0d, LOAD_Q %0d, RUN %0d cycles, %0d errors",
                cs, typ ? "BMM" : "FC ", M, K, N, kxn ? "KxN" : "NxK", t_a, t_b, t_q, t_run, case_err);
     end
-    // drain behind needs the shape to fit half a C (M * NB <= 512) and half a
+    // drain behind needs the shape to fit half a C (M * NB <= 1024) and half a
     // Q (NB <= 64); else the RUN is refused and nothing starts. Data are the
     // last case's buffers (only the return codes and later commands matter).
     cmd_ok(7'h05, 32'd16, 32'd1040, t_set);
-    db_check(512, 16, 16, 32'd0);               // 512 words: accepted
-    db_check(513, 16, 16, ERR);                 // 513 words: refused
+    db_check(64, 16, 256, 32'd0);               // 1024 words: accepted
+    db_check(65, 16, 256, ERR);                 // 1040 words: refused
     db_check(1, 16, 1024, 32'd0);               // NB 64: accepted
     db_check(1, 16, 1040, ERR);                 // NB 65: refused
-    cmd_ok(7'h00, 32'd513, (32'd16 << 16) | 32'd16, t_set);
+    cmd_ok(7'h00, 32'd65, (32'd256 << 16) | 32'd16, t_set);
     cmd_ok(7'h13, BASE + C_AT, 32'd6, t_run);   // the same shape as a plain RUN: fine
     $display("drain behind capacity: 4 checks, %0d errors so far", errors);
+
+    // the whole C holds M * NB <= 2048 words
+    cmd_ok(7'h00, 32'd128, (32'd256 << 16) | 32'd16, t_set);
+    cmd(3'd1, 7'h00, 32'd129, (32'd256 << 16) | 32'd16, res, t_set);
+    if (res !== ERR) begin errors = errors + 1; $display("ERROR: shape of 2064 C words accepted"); end
+    $display("C capacity: 2 checks, %0d errors so far", errors);
 
     // an illegal output range: NPU_BUS, and the NPU takes the next job
     cmd_ok(7'h05, 32'd16, 32'd16, t_set);

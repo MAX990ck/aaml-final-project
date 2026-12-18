@@ -86,7 +86,7 @@ module NPU_GemmSeq #(
   parameter NB_W   = 8,                         // NB width
   parameter A_AW   = 13,                        // A buffer address (128-bit words)
   parameter B_AW   = 11,                        // B buffer address (128-bit words)
-  parameter C_AW   = 10,                        // C buffer address (512-bit words)
+  parameter C_AW   = 11,                        // C buffer address (512-bit words)
   parameter Q_AW   = 9                          // quant param address (4 channels)
 ) (
   // Global
