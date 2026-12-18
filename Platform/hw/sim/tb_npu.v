@@ -340,6 +340,58 @@ module tb_npu;
     cmd_ok(7'h12, BASE + Q_AT, 32'h02, t_set);
     $display("Q half: 3 checks, %0d errors so far", errors);
 
+    // two K-split GEMMs side by side (RUN rs2[11]: C half rs2[5], Q half
+    // rs2[5]) against the same two run one after the other: M 125, K 512 in
+    // chunks of 256, two N groups of 128; operands dense per chunk / tile
+    begin : hs_test
+      integer g, k, m, n, i, hs_bad, t;
+      reg [31:0] rs;
+      localparam [31:0] HA = 32'h0030_0000, HB = 32'h0031_0000, HQ = 32'h0033_0000,
+                        HC0 = 32'h0034_0000, HC1 = 32'h0035_0000;
+      for (i = 0; i < 2 * 125 * 256; i = i + 1) u_mem.mem[HA + i] = $urandom;
+      for (i = 0; i < 4 * 128 * 256; i = i + 1) u_mem.mem[HB + i] = $urandom;
+      for (i = 0; i < 4 * 256; i = i + 1) u_mem.mem[HQ + i] = (i % 4 == 3) ? (($urandom % 2) ? 8'hff : 8'h00) : $urandom;
+      for (i = 0; i < 125 * 256; i = i + 1) begin u_mem.mem[HC0 + i] = 8'h11; u_mem.mem[HC1 + i] = 8'h22; end
+      cmd_ok(7'h00, 32'd125, (32'd128 << 16) | 32'd256, t);
+      cmd_ok(7'h01, (32'd127 << 16) | (32'h80 << 8) | 32'd5, 32'd5, t);
+      cmd_ok(7'h02, 32'd1518500250, 32'hffff_fff4, t);
+      cmd_ok(7'h03, 0, 0, t);
+      cmd_ok(7'h04, 0, 0, t);
+      cmd_ok(7'h05, 0, 32'd256, t);
+      // chunk k in A words 2000 k ..
+      for (k = 0; k < 2; k = k + 1) cmd_ok(7'h10, BASE + HA + k * 125 * 256, (k * 2000) << 16, t);
+      // one after the other: group g, chunks 0, 1 (C addressed as a whole)
+      for (g = 0; g < 2; g = g + 1) begin
+        cmd_ok(7'h12, BASE + HQ + g * 512, 32'd2, t);
+        for (k = 0; k < 2; k = k + 1) begin
+          cmd_ok(7'h11, BASE + HB + (g * 2 + k) * 32768, (k & 1) << 3, t);
+          cmd_ok(7'h13, BASE + HC0 + g * 128, (k == 0 ? 32'd2 : 32'd4) | ((k & 1) << 3) | ((k * 2000) << 16), t);
+        end
+      end
+      // side by side: chunk 0 of both groups, then chunk 1 of both (drains)
+      for (g = 0; g < 2; g = g + 1) cmd_ok(7'h12, BASE + HQ + g * 512, 32'd2 | (g << 3), t);
+      for (k = 0; k < 2; k = k + 1)
+        for (g = 0; g < 2; g = g + 1) begin
+          cmd_ok(7'h11, BASE + HB + (g * 2 + k) * 32768, g << 3, t);
+          cmd_ok(7'h13, BASE + HC1 + g * 128, (k == 0 ? 32'd2 : 32'd4) | (g << 3) | (g << 5) | (32'd1 << 11) |
+                 ((k * 2000) << 16), t);
+        end
+      hs_bad = 0;
+      for (i = 0; i < 125 * 256; i = i + 1)
+        if (u_mem.mem[HC1 + i] !== u_mem.mem[HC0 + i]) begin
+          hs_bad = hs_bad + 1;
+          if (hs_bad <= 3) $display("  C half byte %0d: %h, want %h", i, u_mem.mem[HC1 + i], u_mem.mem[HC0 + i]);
+        end
+      errors = errors + hs_bad;
+      // refused: rs2[11] with drain behind, or a shape over half a C
+      cmd(3'd1, 7'h13, BASE + HC1, 32'h0816, rs, t);
+      if (rs !== ERR) begin errors = errors + 1; $display("ERROR: rs2[11] with drain behind: %h", rs); end
+      cmd_ok(7'h00, 32'd125, (32'd256 << 16) | 32'd16, t);
+      cmd(3'd1, 7'h13, BASE + HC1, 32'h0802, rs, t);
+      if (rs !== ERR) begin errors = errors + 1; $display("ERROR: rs2[11] over half a C: %h", rs); end
+      $display("C halves side by side: %0d bytes differ, %0d errors so far", hs_bad, errors);
+    end
+
     $display("tb_npu: %0d cases, coherence lines %0d, model errors %0d, errors %0d -> %s",
              ncases, coh_lines, u_mem.errors, errors,
              (errors == 0 && u_mem.errors == 0) ? "PASS" : "FAIL");

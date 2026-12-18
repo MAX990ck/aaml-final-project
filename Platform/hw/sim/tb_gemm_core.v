@@ -49,6 +49,7 @@ module tb_gemm_core #(parameter ROWS = 16);
     .cfg_ctslot  (2'd0),
     .cfg_db      (1'b0),                         // drain in the job (no drain behind)
     .cfg_half    (1'b0),
+    .cfg_hsel    (1'b0),
     .cfg_rbank   (1'b0),
     .dr_free     (1'b1),                         // nothing else drains
     .hand        (),

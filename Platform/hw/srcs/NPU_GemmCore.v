@@ -113,7 +113,8 @@ module NPU_GemmCore #(
   input                     cfg_bbank,          // B bank of the job
   input      [1:0]          cfg_ctslot,         // CT slot of the job
   input                     cfg_db,             // drain behind: end at the hand-over
-  input                     cfg_half,           // C / Q half (C only with cfg_db)
+  input                     cfg_half,           // C / Q half (C only with cfg_db or cfg_hsel)
+  input                     cfg_hsel,           // C half cfg_half without drain behind
   input                     cfg_rbank,          // R bank: the drain reads R[m + 512 * cfg_rbank]
   input                     dr_free,            // the consumer took the previous drain
   output                    hand,               // Pulse: drain handed over
@@ -237,6 +238,7 @@ module NPU_GemmCore #(
   reg                  bbank_r;                   // B bank of the job
   reg [1:0]            ctslot_r;                  // CT slot of the job
   reg                  db_r, half_r;              // drain behind, C / Q half
+  reg                  hs_r;                      // C half half_r (cfg_hsel)
   reg signed [31:0]    mult_r;
   reg signed [5:0]     shift_r;
   reg [FIFO_AW:0]      inflight_r;                // groups issued, not yet in the FIFO
@@ -247,6 +249,7 @@ module NPU_GemmCore #(
   reg                  d_q_bias_r, d_zp_r;
   reg [1:0]            d_ctslot_r;
   reg                  d_db_r, d_half_r;
+  reg                  d_hs_r;
   reg                  rbank_r, d_rbank_r;
   reg signed [31:0]    d_mult_r;
   reg signed [5:0]     d_shift_r;
@@ -268,6 +271,7 @@ module NPU_GemmCore #(
       bbank_r    <= 1'b0;
       ctslot_r   <= 2'd0;
       db_r       <= 1'b0;
+      hs_r       <= 1'b0;
       half_r     <= 1'b0;
       rbank_r    <= 1'b0;
       mult_r     <= 32'sd0;
@@ -279,6 +283,7 @@ module NPU_GemmCore #(
       d_zp_r      <= 1'b0;
       d_ctslot_r  <= 2'd0;
       d_db_r      <= 1'b0;
+      d_hs_r      <= 1'b0;
       d_half_r    <= 1'b0;
       d_rbank_r   <= 1'b0;
       d_mult_r    <= 32'sd0;
@@ -296,6 +301,7 @@ module NPU_GemmCore #(
         bbank_r   <= cfg_bbank;
         ctslot_r  <= cfg_ctslot;
         db_r      <= cfg_db;
+        hs_r      <= cfg_hsel;
         half_r    <= cfg_half;
         rbank_r   <= cfg_rbank;
         mult_r    <= cfg_mult;
@@ -309,6 +315,7 @@ module NPU_GemmCore #(
         d_zp_r      <= zp_r;
         d_ctslot_r  <= ctslot_r;
         d_db_r      <= db_r;
+        d_hs_r      <= hs_r;
         d_half_r    <= half_r;
         d_rbank_r   <= rbank_r;
         d_mult_r    <= mult_r;
@@ -515,8 +522,8 @@ module NPU_GemmCore #(
   wire [C_AW-1:0]      rmw_wrad = tc_sr[ALIGN-1];
 
   // ---------------- C buffer: 16 x int32 per word, two halves ----------------
-  // Half = address bit C_AW-1, or the job's half with cfg_db (its addresses
-  // stay below 2^(C_AW-1)). The stream reads / writes one half, a drain behind it
+  // Half = address bit C_AW-1, or the job's half with cfg_db / cfg_hsel (its
+  // addresses stay below 2^(C_AW-1)). The stream reads / writes one half, a drain behind it
   // reads the other: one read and one write port per half.
   localparam CH_AW = C_AW - 1;
   reg  [COLS*32-1:0]   c_mem0 [0:(1<<CH_AW)-1];
@@ -525,9 +532,9 @@ module NPU_GemmCore #(
   reg                  rmw_h_d;                   // half of last cycle's RMW read
   reg                  dr_h_d;                    // half of last cycle's drain read
   wire [COLS*32-1:0]   c_sum;
-  wire                 rmw_rh  = db_r ? half_r : rmw_rdad[C_AW-1];
-  wire                 rmw_wh  = db_r ? half_r : rmw_wrad[C_AW-1];
-  wire                 dr_h    = d_db_r ? d_half_r : dr_caddr[C_AW-1];
+  wire                 rmw_rh  = (db_r || hs_r) ? half_r : rmw_rdad[C_AW-1];
+  wire                 rmw_wh  = (db_r || hs_r) ? half_r : rmw_wrad[C_AW-1];
+  wire                 dr_h    = (d_db_r || d_hs_r) ? d_half_r : dr_caddr[C_AW-1];
   wire                 c_rd0   = (rmw_rd && !rmw_rh) || (dr_valid && !dr_h);
   wire                 c_rd1   = (rmw_rd && rmw_rh) || (dr_valid && dr_h);
   wire [CH_AW-1:0]     c_rdad0 = (dr_valid && !dr_h) ? dr_caddr[CH_AW-1:0] : rmw_rdad[CH_AW-1:0];

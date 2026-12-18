@@ -204,7 +204,9 @@ uint32_t Npu(uint32_t f7, uintptr_t rs1, uintptr_t rs2) {
     case 0x12: {                                     // LOAD_Q
       const int32_t* src = reinterpret_cast<const int32_t*>(rs1);
       if (!(rs2 & 2)) return kErr;                   // per-channel records: refused
-      for (uint32_t n = 0; n < n_; ++n) qb_[n] = src[n];
+      const uint32_t qh = (rs2 >> 3) & 1;            // Q half: channel + 1024 (half 1: N <= 1024)
+      if (qh && n_ > 1024) return kErr;
+      for (uint32_t n = 0; n < n_; ++n) qb_[qh * 1024 + n] = src[n];
       return 0;
     }
     case 0x13: {                                     // RUN
@@ -220,6 +222,11 @@ uint32_t Npu(uint32_t f7, uintptr_t rs1, uintptr_t rs2) {
       }
       const int bank = (rs2 >> 3) & 1;
       const bool toa = (rs2 >> 10) & 1;              // C rows to A: rs1 = rstep << 16 | word
+      const uint32_t qh = (rs2 >> 5) & 1;            // Q half of the drain (and C half with rs2[11])
+      const bool hs = (rs2 >> 11) & 1;               // one C half without drain behind
+      if (drain && qh && n_ > 1024) return kErr;
+      if (hs && ((rs2 & 16) || toa || m_ * ((n_ + 15) / 16) > 1024 || n_ > 1024)) return kErr;
+      const uint32_t coff = hs ? qh * 1024 : 0;      // Cacc columns of that half
       const uint32_t abase = (rs2 >> 16) & 0x1fff;   // A word of A[0][0]
       int8_t* c = reinterpret_cast<int8_t*>(rs1);
       const uint32_t cs = cst_ ? cst_ : n_, kb = (k_ + 15) / 16, nbw = (n_ + 15) / 16;
@@ -228,15 +235,15 @@ uint32_t Npu(uint32_t f7, uintptr_t rs1, uintptr_t rs2) {
       for (uint32_t m = 0; m < m_; ++m) {
         if (toa) memset(crow, 0, sizeof(crow));
         for (uint32_t n = 0; n < n_; ++n) {
-          int32_t acc = init ? 0 : Cacc[m][n];
+          int32_t acc = init ? 0 : Cacc[m][coff + n];
           for (uint32_t k = 0; k < k_; ++k) {
             const int32_t a = (int8_t)A[(abase + m * kb + k / 16) & 8191][k % 16];
             const int32_t b = Bb[bank][k * 2048 + n];
             acc += zp_en_ ? (a + oa_) * (b + ob_) : a * b;
           }
-          Cacc[m][n] = acc;
+          Cacc[m][coff + n] = acc;
           if (!drain) continue;
-          if (q_bias_) acc += qb_[n];
+          if (q_bias_) acc += qb_[qh * 1024 + n];
           int32_t o = tflite::MultiplyByQuantizedMultiplier(acc, mult_, shift_) + out_zp_;
           o = o < act_min_ ? act_min_ : (o > act_max_ ? act_max_ : o);
           if (toa) crow[n] = (int8_t)o;

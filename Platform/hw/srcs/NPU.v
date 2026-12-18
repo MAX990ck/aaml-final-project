@@ -119,6 +119,10 @@
 //                  over); jobs that share none of its resources go on
 //                  meanwhile (an EW_RUN beside, a LOAD_A with rs2[5] into
 //                  the other R bank, a LOAD_B into the other bank)
+//                  rs2[11] = 1 (not rs2[4], not rs2[10]): C half rs2[5]
+//                  only (M * NB <= 1024, NB <= 64, else NPU_ERR): two K-split
+//                  GEMMs accumulate side by side, one per half (each with
+//                  its own Q half)
 //   14 CACHE_CLEAN rs1 = address, rs2 = bytes (no rs2[0] flag)
 //   15 CACHE_FLUSH rs1 = address, rs2 = bytes
 //   16 EW_RUN      rs1 = out[0][0], row stride from SET_STRIDE rs2 (0 =
@@ -234,7 +238,8 @@
 //          2026-12-17  command queue (funct3 = 3, 16 deep, 8 since 2026-12-18) and QDRAIN: the CPU
 //                      issues the next commands while a job runs
 //          2026-12-18  C buffer of 2048 words (M * NB <= 2048; drain behind:
-//                      halves of 1024)
+//                      halves of 1024); RUN rs2[11]: one C half without
+//                      drain behind
 //////////////////////////////////////////////////////////////////////////////////
 
 
@@ -608,6 +613,7 @@ module NPU (
     reg          ew_toa_r;                      // EW_RUN: output to the A buffer (the job)
     reg          ew_thr_r;                      // EW_RUN: RSUM through the thresholds
     reg          run_db_r, run_half_r, run_cthi_r;   // RUN: drain behind, half, CT slot bit 1
+    reg          run_hs_r;                      // RUN rs2[11]: C half run_half_r only
     reg          run_wait_r;                    // RUN behind: complete when its drain is out
     reg          run_rbank_r;                   // RUN: R bank its drain reads
     reg          rbg_r;                         // a RUN computes in the background (rs2[9])
@@ -1006,6 +1012,7 @@ module NPU (
         .cfg_ctslot         ({run_cthi_r, run_bank_r}),
         .cfg_db             (run_db_r),
         .cfg_half           (run_half_r),
+        .cfg_hsel           (run_hs_r),
         .cfg_rbank          (run_rbank_r),
         .dr_free            (!bg_r),
         .hand               (core_hand),
@@ -1466,6 +1473,7 @@ module NPU (
             ew_toa_r      <= 1'b0;
             ew_thr_r      <= 1'b0;
             run_db_r      <= 1'b0;
+            run_hs_r      <= 1'b0;
             run_wait_r    <= 1'b0;
             run_rbank_r   <= 1'b0;
             run_hand_r    <= 1'b0;
@@ -1554,6 +1562,7 @@ module NPU (
                                  ((job_r == C_RUN) && c_rs2[9] && !c_rs2[2]);   // a K tile without a drain
                 run_bank_r    <= c_rs2[3];
                 run_db_r      <= run_db_now;
+                run_hs_r      <= c_rs2[11];
                 run_wait_r    <= c_rs2[7];
                 run_rbank_r   <= c_rs2[8];
                 run_toa_r     <= c_rs2[10];

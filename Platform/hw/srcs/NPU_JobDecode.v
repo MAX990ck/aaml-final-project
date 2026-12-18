@@ -127,7 +127,7 @@ module NPU_JobDecode (
   end
 
   // ---------------- refused jobs ----------------
-  // a RUN with drain behind needs the shape to fit half a C (M * NB <= 512)
+  // a RUN with drain behind needs the shape to fit half a C (M * NB <= 1024)
   // and half a Q (NB <= 64)
   assign run_db_now = is_run && c_rs2[4] && (c_rs2[2:1] == 2'b11);
   // R bank 1 (LOAD_A rs2[3], RUN rs2[8]) holds rows 512.. of bank 0: M <= 512
@@ -136,6 +136,10 @@ module NPU_JobDecode (
   // the same for an EW_RUN's row terms (to A, rs2[7]; R bank rs2[8]) of its rows
   wire ew_rbank_bad = (ew_rows_r > 10'd512) && c_rs2[3] && c_rs2[7] && c_rs2[8];
   wire run_toa_bad = is_run && c_rs2[10] && (c_rs2[4] || !c_rs2[2]);
+  // rs2[11]: one C half (rs2[5]) without drain behind or C to A, the shape
+  // fitting half a C
+  wire run_hs     = is_run && c_rs2[11];
+  wire run_hs_bad = run_hs && (c_rs2[4] || c_rs2[10] || !half_ok_r);
   // per-channel quantization is gone: LOAD_Q records, or a drain after a
   // SET_QUANT without rs2[0]
   wire q_bad = (is_ld_q && !c_rs2[1]) || (is_run && c_rs2[2] && !q_ok_r);
@@ -143,7 +147,7 @@ module NPU_JobDecode (
   // drain that reads it); with N > 1024 half 0 spans both halves
   wire q_big     = (n_r > 12'd1024);
   wire qhalf_bad = q_big && ((is_ld_q && c_rs2[3]) || (is_run && c_rs2[2] && c_rs2[5]));
-  assign prep_bad = is_ew ? (!ew_ok_r || ew_rbank_bad) : run_toa_bad || q_bad || qhalf_bad ||
+  assign prep_bad = is_ew ? (!ew_ok_r || ew_rbank_bad) : run_toa_bad || run_hs_bad || q_bad || qhalf_bad ||
                     ((!is_ctl && !shape_ok_r) || (run_db_now && !half_ok_r) || rbank_bad);
 
   // ---------------- resources ----------------
@@ -178,7 +182,7 @@ module NPU_JobDecode (
       j_ex[RS_CORE]          = 1'b1;
       j_rd[RS_A]             = 1'b1;
       j_rd[RS_BB + c_rs2[3]] = 1'b1;
-      if (run_db_now) j_wr[RS_CH + c_rs2[5]] = 1'b1;
+      if (run_db_now || run_hs) j_wr[RS_CH + c_rs2[5]] = 1'b1;
       else            j_wr[RS_CH +: 2]       = 2'b11;
       if (c_rs2[10]) begin                      // C rows to A: the A writer
         j_ex[RS_TOA] = 1'b1;
