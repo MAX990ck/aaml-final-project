@@ -216,8 +216,24 @@ module NPU_EwCore #(
   reg                  npass_r, nend_r;
   reg                  nvalid_r;
 
-  wire                 f_last_g = (fg_r == cb_r - 1'b1);
-  wire                 f_last_m = (fm_r == rows_r - 1'b1);
+  // fg_r == cb_r - 1, fm_r == rows_r - 1 as registers (flg_r, flm_r): set
+  // with fg_r / fm_r (cb_r, rows_r change only at the start); the compares
+  // sat in front of the next X address and the A buffer read. Simulation
+  // checks them every cycle (EW LAST MISMATCH).
+  reg                  flg_r, flm_r;
+  wire                 f_last_g = flg_r;
+  wire                 f_last_m = flm_r;
+  wire [CB_W-1:0]      fg_p1    = fg_r + 1'b1;
+  wire [CB_W-1:0]      cb_m1    = cb_r - 1'b1;
+  wire [M_W-1:0]       fm_p1    = fm_r + 1'b1;
+  wire [M_W-1:0]       rows_m1  = rows_r - 1'b1;
+  wire [CB_W-1:0]      cfg_cb_m1   = cfg_cb - 1'b1;
+  wire [M_W-1:0]       cfg_rows_m1 = cfg_rows - 1'b1;
+`ifndef SYNTHESIS
+  always @(posedge clk)
+    if (rst_n && (flg_r != (fg_r == cb_m1) || flm_r != (fm_r == rows_m1)))
+      $display("EW LAST MISMATCH at %0t: g %0d/%0d m %0d/%0d", $time, flg_r, fg_r == cb_m1, flm_r, fm_r == rows_m1);
+`endif
   wire                 f_again  = md_stat && !fpass_r;          // row once more
   // slot filled: F_D (with Y: always, its entry waited for the slot; no Y:
   // X data held in fx_r, when the slot frees), F_Y without Y (X data on
@@ -229,9 +245,20 @@ module NPU_EwCore #(
   wire [A_AW-1:0]      x_word   = xrow_r + (xc_r ? {{(A_AW-CB_W){1'b0}}, fg_r} : {A_AW{1'b0}});
   wire [A_AW-1:0]      y_word   = yrow_r + (yc_r ? {{(A_AW-CB_W){1'b0}}, fg_r} : {A_AW{1'b0}});
   // the group after (fg_r, fm_r): its X word, read in F_D with a Y operand
-  wire [A_AW-1:0]      xrow_nx  = (f_last_g && !f_again) ? (xrow_r + xr_step_r) : xrow_r;
-  wire [CB_W-1:0]      fg_nx    = f_last_g ? {CB_W{1'b0}} : (fg_r + 1'b1);
-  wire [A_AW-1:0]      x_word_nx = xrow_nx + (xc_r ? {{(A_AW-CB_W){1'b0}}, fg_nx} : {A_AW{1'b0}});
+  // The three cases come straight from registers; f_last_g and f_again only
+  // pick one (they used to select the adder's input: 100 MHz path
+  // fpass_r -> f_again (fanout 76) -> adder -> A buffer address).
+  wire [A_AW-1:0]      xnx_g    = xrow_r + (xc_r ? {{(A_AW-CB_W){1'b0}}, fg_p1} : {A_AW{1'b0}});
+  wire [A_AW-1:0]      xnx_row  = xrow_r + xr_step_r;
+  wire [A_AW-1:0]      x_word_nx = !f_last_g ? xnx_g : f_again ? xrow_r : xnx_row;
+`ifndef SYNTHESIS
+  wire [A_AW-1:0]      xrow_nx_chk  = (f_last_g && !f_again) ? (xrow_r + xr_step_r) : xrow_r;
+  wire [CB_W-1:0]      fg_nx_chk    = f_last_g ? {CB_W{1'b0}} : (fg_r + 1'b1);
+  wire [A_AW-1:0]      x_word_nx_chk = xrow_nx_chk + (xc_r ? {{(A_AW-CB_W){1'b0}}, fg_nx_chk} : {A_AW{1'b0}});
+  always @(posedge clk)
+    if (rst_n && job_r && x_word_nx !== x_word_nx_chk)
+      $display("EW XNX MISMATCH at %0t: %0d vs %0d", $time, x_word_nx, x_word_nx_chk);
+`endif
   reg  [127:0]         fx_r;                    // X data of the group being fetched (with Y)
   reg                  xv_r;                    // X data on a_rdata this cycle
 
@@ -247,7 +274,10 @@ module NPU_EwCore #(
   reg  [31:0]          fifo0 [0:FIFO_D/2-1];    // words at even positions
   reg  [31:0]          fifo1 [0:FIFO_D/2-1];    // odd positions
   reg  [FIFO_AW:0]     wp_r, rp_r;
-  wire [FIFO_AW:0]     fifo_cnt = wp_r - rp_r;
+  // the count as a register (= wp_r - rp_r; simulation: FIFO CNT MISMATCH):
+  // the subtraction sat in front of every issue / push room check
+  reg  [FIFO_AW:0]     fcnt_r;
+  wire [FIFO_AW:0]     fifo_cnt = fcnt_r;
 
   // ---------------- row results (RSUM / STAT) ----------------
   reg  signed [31:0]   acc_r;                   // RSUM: running row sum
@@ -267,6 +297,13 @@ module NPU_EwCore #(
 
   reg  [AR_N-1:0]      ar_v_r;                  // ARITH pipeline valid
   reg  [4:0]           ar_fly_r;                // ARITH issues (2 words each) not yet pushed
+  // the FIFO words plus the words of the ARITH issues in flight, as a
+  // register: the ARITH room check was two carry chains (wp - rp, + 2 fly)
+  // in front of the issue -> A buffer read address path. An ARITH push
+  // moves two words from in flight to the FIFO (no change); a one-word push
+  // adds 1, a pop takes 1 or 2, an issue adds 2. Simulation compares it with
+  // the sum every cycle (AR OCC MISMATCH).
+  reg  [6:0]           ar_occ_r;
   reg  [SM_N-1:0]      sm_v_r;                  // softmax lane pipeline valid
   reg  [3:0]           sm_fly_r;                // OUT words issued, not yet pushed
   wire                 smpush   = md_out && sm_v_r[SM_N-1];   // an OUT word enters the FIFO
@@ -299,12 +336,17 @@ module NPU_EwCore #(
 
   // RSUM: masked sum of the 16 bytes; STAT pass 0: masked max (trees,
   // registered in red_*_r, used the cycle after the group)
+  // The masked bytes are registers, loaded with cx_r / cok_r (from nx_r /
+  // nok_r): the mask (cok_r, 42 loads far apart) sat in front of the sum
+  // tree. Simulation checks them against cx_r / cok_r (EW MASK MISMATCH).
+  reg  [127:0]         mbm_r;                   // masked bytes for the max (-128)
+  reg  [127:0]         sbm_r;                   // masked bytes for the sum (0)
   wire signed [7:0]    mb [0:15];               // masked bytes for the max
   wire signed [7:0]    sb [0:15];               // masked bytes for the sum
   generate
     for (gi = 0; gi < 16; gi = gi + 1) begin : g_mask
-      assign mb[gi] = col_ok[gi] ? $signed(cx_r[8*gi +: 8]) : -8'sd128;
-      assign sb[gi] = col_ok[gi] ? $signed(cx_r[8*gi +: 8]) : 8'sd0;
+      assign mb[gi] = $signed(mbm_r[8*gi +: 8]);
+      assign sb[gi] = $signed(sbm_r[8*gi +: 8]);
     end
   endgenerate
 
@@ -319,7 +361,7 @@ module NPU_EwCore #(
   wire signed [7:0]    m1_6 = smax(mb[12], mb[13]), m1_7 = smax(mb[14], mb[15]);
   wire signed [7:0]    m2_0 = smax(m1_0, m1_1),     m2_1 = smax(m1_2, m1_3);
   wire signed [7:0]    m2_2 = smax(m1_4, m1_5),     m2_3 = smax(m1_6, m1_7);
-  wire signed [7:0]    gmax = smax(smax(m2_0, m2_1), smax(m2_2, m2_3));
+    // (the last two levels of the max run in the next stage, from red_m2_r)
 
   wire signed [8:0]    s1_0 = sb[0] + sb[1],   s1_1 = sb[2] + sb[3];
   wire signed [8:0]    s1_2 = sb[4] + sb[5],   s1_3 = sb[6] + sb[7];
@@ -372,7 +414,8 @@ module NPU_EwCore #(
 
   reg                  red_v_r;                 // a reduced group is pending
   reg                  red_first_r, red_end_r;
-  reg  signed [7:0]    red_max_r;
+    reg  signed [7:0]    red_m2_r [0:3];          // the max tree after two levels
+  wire signed [7:0]    red_max = smax(smax(red_m2_r[0], red_m2_r[1]), smax(red_m2_r[2], red_m2_r[3]));
   reg  signed [11:0]   red_sum_r;
 
   // ---------------- group progress per mode ----------------
@@ -382,8 +425,8 @@ module NPU_EwCore #(
                                   (md_out && ({1'b0, fifo_cnt} + sm_fly_r < FIFO_D)));
   wire                 cpush    = cvalid_r && md_copy && (fifo_cnt < FIFO_D - 1);
   // ARITH: 8 elements (2 words) per issue; FIFO room for every word in flight
-  wire                 ar_issue = cvalid_r && md_ar &&
-                                  ({1'b0, fifo_cnt} + {ar_fly_r, 1'b0} + 7'd2 <= FIFO_D);
+  // (ar_occ_r = fifo_cnt + 2 ar_fly_r, kept as a register: below)
+  wire                 ar_issue = cvalid_r && md_ar && (ar_occ_r + 7'd2 <= FIFO_D);
   // RSUM: a row's groups go on while the row before is in the threshold
   // search or its record is pushed; only its last group waits for them (the
   // record register and the search take one row at a time)
@@ -492,6 +535,8 @@ module NPU_EwCore #(
     if (!rst_n) begin
       fm_r     <= {M_W{1'b0}};
       fg_r     <= {CB_W{1'b0}};
+      flg_r    <= 1'b0;
+      flm_r    <= 1'b0;
       fpass_r  <= 1'b0;
       xrow_r   <= {A_AW{1'b0}};
       yrow_r   <= {A_AW{1'b0}};
@@ -509,6 +554,8 @@ module NPU_EwCore #(
       if (!job_r && start) begin
         fm_r    <= {M_W{1'b0}};
         fg_r    <= {CB_W{1'b0}};
+        flg_r   <= (cfg_cb_m1 == {CB_W{1'b0}});
+        flm_r   <= (cfg_rows_m1 == {M_W{1'b0}});
         fpass_r <= 1'b0;
         xrow_r  <= cfg_x_base;
         yrow_r  <= cfg_y_base;
@@ -525,16 +572,20 @@ module NPU_EwCore #(
         npass_r <= fpass_r;
         nend_r  <= f_last_g && !f_again;
         if (!f_last_g) begin
-          fg_r <= fg_r + 1'b1;
+          fg_r  <= fg_r + 1'b1;
+          flg_r <= (fg_p1 == cb_m1);
         end
         else if (f_again) begin                 // STAT: the same row, pass 1
           fg_r    <= {CB_W{1'b0}};
+          flg_r   <= (cb_m1 == {CB_W{1'b0}});
           fpass_r <= 1'b1;
         end
         else begin
           fg_r    <= {CB_W{1'b0}};
+          flg_r   <= (cb_m1 == {CB_W{1'b0}});
           fpass_r <= 1'b0;
           fm_r    <= fm_r + 1'b1;
+          flm_r   <= (fm_p1 == rows_m1);
           xrow_r  <= xrow_r + xr_step_r;
           yrow_r  <= yrow_r + yr_step_r;
         end
@@ -547,9 +598,19 @@ module NPU_EwCore #(
   end
 
   // ---------------- current group ----------------
+  integer mi;
+`ifndef SYNTHESIS
+  always @(posedge clk)
+    for (mi = 0; mi < 16; mi = mi + 1)
+      if (rst_n && (mbm_r[8*mi +: 8] != (cok_r[mi] ? cx_r[8*mi +: 8] : 8'h80) ||
+                    sbm_r[8*mi +: 8] != (cok_r[mi] ? cx_r[8*mi +: 8] : 8'h00)))
+        $display("EW MASK MISMATCH at %0t byte %0d", $time, mi);
+`endif
   always @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
       cx_r     <= 128'd0;
+      mbm_r    <= {16{8'h80}};
+      sbm_r    <= 128'd0;
       cy_r     <= 128'd0;
       cg_r     <= {CB_W{1'b0}};
       cok_r    <= 16'd0;
@@ -561,6 +622,10 @@ module NPU_EwCore #(
     else begin
       if (load_cur) begin
         cx_r     <= nx_r;
+        for (mi = 0; mi < 16; mi = mi + 1) begin
+          mbm_r[8*mi +: 8] <= nok_r[mi] ? nx_r[8*mi +: 8] : 8'h80;
+          sbm_r[8*mi +: 8] <= nok_r[mi] ? nx_r[8*mi +: 8] : 8'h00;
+        end
         cy_r     <= ny_r;
         cg_r     <= ng_r;
         cok_r    <= nok_r;
@@ -590,7 +655,10 @@ module NPU_EwCore #(
       red_v_r     <= 1'b0;
       red_first_r <= 1'b0;
       red_end_r   <= 1'b0;
-      red_max_r   <= 8'sd0;
+            red_m2_r[0] <= 8'sd0;
+      red_m2_r[1] <= 8'sd0;
+      red_m2_r[2] <= 8'sd0;
+      red_m2_r[3] <= 8'sd0;
       red_sum_r   <= 12'sd0;
       ew0_r   <= 32'd0;
       ew1_r   <= 32'd0;
@@ -612,7 +680,10 @@ module NPU_EwCore #(
       if (rs_take || st0_take) begin
         red_first_r <= (cg_r == {CB_W{1'b0}});
         red_end_r   <= cend_r;
-        red_max_r   <= gmax;
+                red_m2_r[0] <= m2_0;
+        red_m2_r[1] <= m2_1;
+        red_m2_r[2] <= m2_2;
+        red_m2_r[3] <= m2_3;
         red_sum_r   <= gsum;
       end
       // RSUM
@@ -632,7 +703,7 @@ module NPU_EwCore #(
       end
       // STAT pass 0: the row max
       if (red_v_r && md_stat) begin
-        mx_r <= (red_first_r || red_max_r > mx_r) ? red_max_r : mx_r;
+                mx_r <= (red_first_r || red_max > mx_r) ? red_max : mx_r;
       end
       // STAT pass 1: sums as the lane lookups return (4 per issue, in
       // lane pairs; int32 adds wrap as the reference's)
@@ -681,6 +752,26 @@ module NPU_EwCore #(
   // ---------------- ARITH: tables, combine, threshold search ----------------
   // parameter words (table writes): 0..255 H0, 256..511 H1, 512..766 t[0..254]
   // (t as a search tree, one RAM per level and lane: NPU_EwLane)
+`ifndef SYNTHESIS
+  // simulation: the gap from a table set's last write to a read of that set
+  // (the lanes write one cycle after lut_we, so a read needs a gap >= 2; the
+  // check asks for 3). Reads: an ARITH / softmax issue, a threshold search.
+  reg  [63:0] tg_cyc;
+  reg  [63:0] tg_lastw [0:1];
+  reg  [63:0] tg_min;
+  initial begin tg_cyc = 0; tg_lastw[0] = 0; tg_lastw[1] = 0; tg_min = 64'hffff_ffff; end
+  wire        tg_rd = ar_issue || sm_issue || thr_go;
+  always @(posedge clk) begin
+    tg_cyc <= tg_cyc + 1;
+    if (lut_we) tg_lastw[lut_wset] <= tg_cyc;
+    if (tg_rd && tg_lastw[tset_r] != 0) begin
+      if (tg_cyc - tg_lastw[tset_r] < tg_min) tg_min <= tg_cyc - tg_lastw[tset_r];
+      if (tg_cyc - tg_lastw[tset_r] < 3)
+        $display("TABLE GAP %0d at cycle %0d (set %0d)", tg_cyc - tg_lastw[tset_r], tg_cyc, tset_r);
+    end
+  end
+  final if (tg_min != 64'hffff_ffff) $display("TABLE GAP min %0d cycles", tg_min);
+`endif
   wire        par_we  = lut_we && (lut_waddr[13:10] == 4'd0);
   wire        h0_we   = par_we && (lut_waddr[9:8] == 2'd0);
   wire        h1_we   = par_we && (lut_waddr[9:8] == 2'd1);
@@ -796,6 +887,12 @@ module NPU_EwCore #(
   wire        pop2  = out_valid2 && out_ready2 && out_ready;
   wire        pop   = out_valid && out_ready;
 
+  always @(posedge clk or negedge rst_n) begin
+    if (!rst_n) ar_occ_r <= 7'd0;
+    else        ar_occ_r <= ar_occ_r + {5'd0, ar_issue, 1'b0} + {6'd0, push && !arpush}
+                            - (pop2 ? 7'd2 : pop ? 7'd1 : 7'd0);
+  end
+
   // word at position i: bank i[0], entry i >> 1; two words go to both banks
   wire [FIFO_AW:0]   wp1   = wp_r + 1'b1;
   wire [FIFO_AW:0]   rp1   = rp_r + 1'b1;
@@ -811,18 +908,32 @@ module NPU_EwCore #(
     if (we_o) fifo1[wa_o] <= wd_o;
   end
 
+`ifndef SYNTHESIS
+  always @(posedge clk)
+    if (rst_n && ar_occ_r != {1'b0, fifo_cnt} + {1'b0, ar_fly_r, 1'b0})
+      $display("AR OCC MISMATCH at %0t: %0d, fifo %0d fly %0d", $time, ar_occ_r, fifo_cnt, ar_fly_r);
+`endif
+
   always @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
-      wp_r <= {(FIFO_AW+1){1'b0}};
-      rp_r <= {(FIFO_AW+1){1'b0}};
+      wp_r   <= {(FIFO_AW+1){1'b0}};
+      rp_r   <= {(FIFO_AW+1){1'b0}};
+      fcnt_r <= {(FIFO_AW+1){1'b0}};
     end
     else begin
       if (arpush)    wp_r <= wp_r + 2'd2;
       else if (push) wp_r <= wp_r + 1'b1;
       if (pop2)      rp_r <= rp_r + 2'd2;
       else if (pop)  rp_r <= rp_r + 1'b1;
+      fcnt_r <= fcnt_r + (arpush ? 2'd2 : push ? 2'd1 : 2'd0)
+                       - (pop2 ? 2'd2 : pop ? 2'd1 : 2'd0);
     end
   end
+`ifndef SYNTHESIS
+  always @(posedge clk)
+    if (rst_n && fcnt_r != wp_r - rp_r)
+      $display("FIFO CNT MISMATCH at %0t: %0d, %0d", $time, fcnt_r, wp_r - rp_r);
+`endif
 
   wire [31:0] rd_e = fifo0[rp_r[0] ? rp1[FIFO_AW-1:1] : rp_r[FIFO_AW-1:1]];
   wire [31:0] rd_o = fifo1[rp_r[0] ? rp_r[FIFO_AW-1:1] : rp1[FIFO_AW-1:1]];

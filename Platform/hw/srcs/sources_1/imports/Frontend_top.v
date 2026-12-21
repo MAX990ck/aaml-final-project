@@ -36,6 +36,7 @@ wire        ibuf_push;
 wire        ibuf_flush;
 wire        fetch_valid;
 wire        ibus_ready;
+wire        ibus_ready_nf;
 wire        ibus_hit;
 wire        inst_valid;
 wire [31:0] fetch_addr;
@@ -95,6 +96,7 @@ end
         .ibuf_flush_o       (ibuf_flush),
         .ibus_hit_i         (ibus_hit),
         .ibus_ready_i       (ibus_ready),
+        .ibus_ready_nf_i    (ibus_ready_nf),
         .inst_valid_i       (inst_valid),
         .ibus_fetch_vld_o   (fetch_valid),
         .flush_status_i     (flush_status),
@@ -109,6 +111,7 @@ end
         .fetch_vld      (fetch_valid),
         .fetch_addr     (fetch_addr),
         .ibus_ready     (ibus_ready),
+        .ibus_ready_nf  (ibus_ready_nf),
         .inst_valid     (inst_valid),
         .ibus_hit       (ibus_hit),
         .inst_o         (inst_data),

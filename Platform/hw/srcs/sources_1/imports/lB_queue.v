@@ -33,7 +33,11 @@ reg [CNT_WIDTH-1:0] count;
 
 wire empty = (count == 0);
 wire full  = (count == DEPTH);
-wire accept = ~full | pop_i;
+// Not ~full | pop_i: the frontend never pushes into a full queue (Inst_buf
+// throttles fetch at DEPTH-3 with one fetch in flight), and leaving pop_i
+// out keeps the pop (req_inst, which ends at the D-cache hit) off every
+// entry write enable.
+wire accept = ~full;
 wire valid  = ~empty;
 
 integer i;
@@ -48,9 +52,6 @@ always @(posedge clk_i or negedge rst_n) begin
         wr_ptr <= 0;
         rd_ptr <= 0;
         count  <= 0;
-        for (i = 0; i < DEPTH; i = i + 1) begin
-            ram_q[i] <= 0;
-        end
     end else if (flush_i)begin // flush
 		wr_ptr <= 0;
 		rd_ptr <= 0;
@@ -58,7 +59,6 @@ always @(posedge clk_i or negedge rst_n) begin
 	end else begin
         // Push
         if (accept && push_i) begin
-            ram_q[wr_ptr] <= data_i;
             wr_ptr <= (wr_ptr == DEPTH - 1) ? 0 : wr_ptr + 1;
         end
 
@@ -77,6 +77,19 @@ always @(posedge clk_i or negedge rst_n) begin
         endcase
 
     end
+end
+
+// Entries: written outside the flush priority. A write in a flush cycle is
+// never read, because the pointers restart at 0 and a later push overwrites
+// the entry first; so the redirect (flush) stays off the entries' write
+// enables.
+integer j;
+always @(posedge clk_i or negedge rst_n) begin
+    if (~rst_n) begin
+        for (j = 0; j < DEPTH; j = j + 1)
+            ram_q[j] <= 0;
+    end else if (accept && push_i)
+        ram_q[wr_ptr] <= data_i;
 end
 
 endmodule

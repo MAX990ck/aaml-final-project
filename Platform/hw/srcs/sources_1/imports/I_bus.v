@@ -3,6 +3,7 @@ module I_bus(
     input rst_n,
     
     output       ibus_ready,
+    output       ibus_ready_nf,   // ibus_ready without the flush (redirect) term
     output       inst_valid,
     output       ibus_hit,
     
@@ -63,6 +64,7 @@ module I_bus(
     
     // I-Cache
     wire        icache_rdy;
+    wire        icache_rdy_nf;
     wire [31:0] cache_inst;
     wire        icache_excp;
     wire        icache_vld;
@@ -78,6 +80,7 @@ module I_bus(
         .flush_i        (flush_i),
         .flush_status_o (flush_status_o),
         .icache_rdy_o   (icache_rdy),     
+        .icache_rdy_nf_o(icache_rdy_nf),     
         .cpu_inst_o     (cache_inst),       
         .i_exception    (icache_excp),     
         .icache_vld_o   (icache_vld),     
@@ -94,6 +97,7 @@ module I_bus(
     // output
     assign ibus_hit   = icache_hit | rom_hit;
     assign ibus_ready = is_cache_addr ? icache_rdy : 1'b1;
+    assign ibus_ready_nf = is_cache_addr ? icache_rdy_nf : 1'b1;
     
     assign inst_valid = icache_vld | rom_vld; 
     assign inst_o     = icache_vld ? cache_inst : rom_inst;

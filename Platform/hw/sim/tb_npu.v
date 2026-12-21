@@ -91,13 +91,16 @@ module tb_npu;
 
   // ---------------- PERF scoreboard: what the counters must show ----------------
   // job cycles: edges after the accept edge up to the finish edge (NPU_done
-  // rises after it); a direct command is accepted one edge after NPU_start
+  // rises two edges after it: a direct command's completion goes through one
+  // more register, NPU.v dd_r, so the edge before NPU_done is not counted);
+  // a direct command is accepted one edge after NPU_start
   // (it goes through the command register, NPU.v "Command queue"); AXI
   // beats and bursts as the memory sees them
   integer sb_cmds = 0, sb_jobs = 0, sb_busy = 0, sb_rbeat = 0, sb_wbeat = 0, sb_ar = 0;
   reg     sb_inflight = 0, sb_taken = 0;
   always @(posedge clk) begin
     if (sb_inflight && !npu_done) sb_busy = sb_busy + 1;
+    if (npu_done && sb_inflight) sb_busy = sb_busy - 1;   // the dd_r edge
     if (npu_done) sb_inflight = 0;
     if (sb_taken) begin
       sb_inflight = 1;

@@ -40,7 +40,9 @@ module way_32Bx512(
     output [255:0]mem_data_o,
     output vld_o,
     output dty_o,
-    output [17:0]tag_o
+        output [17:0]tag_o,
+    output [17:0]tag_lo_o,
+    output [17:0]tag_hi_o
 );
     // parameter definition //
     // wire write = cpu_wr | mem_wr;
@@ -48,7 +50,8 @@ module way_32Bx512(
     // instance struction //
     DistributedRAM #(
         .DATA_WIDTH(1),
-        .ADDR_WIDTH(9)
+        .ADDR_WIDTH(9),
+        .WR_DELAY(1)
     ) vld_arr (
         .a(index),
         .d(vld_i),
@@ -59,7 +62,8 @@ module way_32Bx512(
     
     DistributedRAM #(
         .DATA_WIDTH(1),
-        .ADDR_WIDTH(9)
+        .ADDR_WIDTH(9),
+        .WR_DELAY(1)
     ) dty_arr (
         .a(index),
         .d(dty_i),
@@ -68,7 +72,8 @@ module way_32Bx512(
         .spo(dty_o)
     );
     
-    tag_block18b t_arr (.clk(clk), .write(mem_wr), .index(index), .tag_i(tag_i), .tag_o(tag_o));
+        tag_block18b t_arr (.clk(clk), .write(mem_wr), .index(index), .tag_i(tag_i), .tag_o(tag_o),
+                        .tag_lo_o(tag_lo_o), .tag_hi_o(tag_hi_o));
     data_block32B d_arr (.clk(clk), .cpu_wr(cpu_wr), .mem_wr(mem_wr), .mask(mask), .index(index), .word_offset(word_offset), .cpu_data_i(cpu_data_i), .mem_data_i(mem_data_i), .cpu_data_o(cpu_data_o), .mem_data_o(mem_data_o));
     
     // input logic //

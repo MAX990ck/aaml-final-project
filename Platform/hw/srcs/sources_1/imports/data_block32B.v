@@ -59,7 +59,8 @@ module data_block32B(
     generate
         for (j = 0; j < 8; j = j + 1) begin : ram_bank
             SDPBRAMD #(
-                .ADDR_WIDTH(9)
+                .ADDR_WIDTH(9),
+                .WR_DELAY(1)     // D-cache data: write a cycle after the hit (see SDPBRAMD)
             ) b (
                 .clk(clk), 
                 .we(wea[j]), 
@@ -72,7 +73,12 @@ module data_block32B(
     endgenerate
     
     // read policy //
-    assign cpu_data_o = word_o[word_offset];
+    // The banks read every cycle and answer the next one (synchronous
+    // read), so the word is selected with the offset of that read, kept in
+    // a register: the select no longer waits for this cycle's address mux.
+    reg [2:0] word_offset_q;
+    always @(posedge clk) word_offset_q <= word_offset;
+    assign cpu_data_o = word_o[word_offset_q];
     assign mem_data_o = {word_o[7],word_o[6],word_o[5],word_o[4],word_o[3],word_o[2],word_o[1],word_o[0]};
     
     

@@ -67,6 +67,10 @@ module Exec(
     ,input [4:0]  MEM_rd_i
     ,input        MEM_reg_wr_en_i
     ,input [31:0] MEM_fwd_data_i
+    // registered forwarding selects for the instruction in its first EX
+    // cycle (Backend_top.v: fwd_sel*_q), 0 = WB, 1 = register file, 2 = MEM
+    ,input [1:0]  fwd_sel1_q_i
+    ,input [1:0]  fwd_sel2_q_i
     ,input [4:0] WB_rd_i
     ,input WB_reg_wr_en_i
     ,input [31:0] wb_data_i
@@ -80,6 +84,10 @@ module Exec(
     ,output wire [31:0] inst_o
     
     ,output wire [31:0] reg_fwd_data1_o
+    
+    ,output wire [31:0] cur_fwd_data1_o    // first EX cycle only: MUL / DIV operands
+    
+    ,output wire [31:0] cur_fwd_data2_o
     ,output wire [31:0] reg_fwd_data2_o
     
     ,output wire [31:0] imm_o
@@ -205,15 +213,33 @@ PipelineRegister #(.WIDTH(2))  reg_bypass_sel (.clk(clk), .rst_n(rst_n), .clear(
 PipelineRegister #(.WIDTH(1))  reg_fetch_invalid (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en),  .data_i(fetch_invalid_i), .data_o(fetch_invalid_o));
 
 
-// Forwarding
-wire [1:0] EX_fwd1_sel;
-wire [1:0] EX_fwd2_sel;
-ForwardUnit m_Forward(
+// Forwarding: the selects are registered one cycle ahead in Backend_top.v
+// (fwd_sel*_q, from the values MEM / WB / EX will hold), so the rd == rs
+// compares are not in front of every EX operand. They only matter in an
+// instruction's first EX cycle (started = 0): later cycles use the
+// operands held from that cycle, and a bubble's operands are not used.
+wire [1:0] EX_fwd1_sel = fwd_sel1_q_i;
+wire [1:0] EX_fwd2_sel = fwd_sel2_q_i;
+`ifndef SYNTHESIS
+// simulation check: the registered selects equal ForwardUnit's
+wire [1:0] chk_fwd1_sel, chk_fwd2_sel;
+ForwardUnit m_Forward_chk(
     .EX_rs1(rs1_o), .EX_rs2(rs2_o), .EX_rs3(rs3_o),
     .MEM_rd(MEM_rd_i), .MEM_reg_wr_en(MEM_reg_wr_en_i),
     .WB_rd(WB_rd_i),   .WB_reg_wr_en(WB_reg_wr_en_i),
-    .EX_fwd_sel1(EX_fwd1_sel), .EX_fwd_sel2(EX_fwd2_sel)
+    .EX_fwd_sel1(chk_fwd1_sel), .EX_fwd_sel2(chk_fwd2_sel)
 );
+integer fwd_chk_n = 0;
+always @(posedge clk) begin
+    if (rst_n && !started && pc_valid_o && is_impl_o &&
+        (chk_fwd1_sel != EX_fwd1_sel || chk_fwd2_sel != EX_fwd2_sel)) begin
+        fwd_chk_n = fwd_chk_n + 1;
+        if (fwd_chk_n <= 20)
+            $display("FWD MISMATCH t=%0t pc=%h rs1=%0d rs2=%0d sel %0d/%0d expected %0d/%0d",
+                     $time, pc_o, rs1_o, rs2_o, EX_fwd1_sel, EX_fwd2_sel, chk_fwd1_sel, chk_fwd2_sel);
+    end
+end
+`endif
 
 wire [31:0] current_fwd_data1;
 wire [31:0] current_fwd_data2;
@@ -274,19 +300,35 @@ end
 
 assign reg_fwd_data1_o = started ? held_fwd_data1 : current_fwd_data1;
 assign reg_fwd_data2_o = started ? held_fwd_data2 : current_fwd_data2;
+// MUL and DIV take their operands only at MUL_DIV_start_o (= EX_start_o,
+// started = 0), where reg_fwd_data*_o = current_fwd_data*: the hold mux
+// stays off the path into the multiplier's DSP cascade.
+assign cur_fwd_data1_o = current_fwd_data1;
+assign cur_fwd_data2_o = current_fwd_data2;
+`ifndef SYNTHESIS
+always @(posedge clk)
+    if (rst_n && MUL_DIV_start_o && (reg_fwd_data1_o !== current_fwd_data1 || reg_fwd_data2_o !== current_fwd_data2))
+        $display("MULDIV OPERAND MISMATCH at %0t", $time);
+`endif
 // ====================================================================
 
 // ALU src
+// The one-cycle units (ALU, branch compare, load / store address and store
+// data, bypass) take current_fwd_data*: their results are used only in the
+// instruction's first EX cycle (EX_start_o, started = 0), where
+// reg_fwd_data* = current_fwd_data*. The held copies matter only to the
+// multi-cycle MUL / DIV and NPU (reg_fwd_data*_o), so the hold mux stays off
+// the ALU's operand path.
 wire [31:0] ALU_src1, ALU_src2;
 Mux2to1 #(.size(32)) m_ALU_SRC1_MUX(
     .sel(ALU_sel1_o),
     .s0(pc_o),
-    .s1(reg_fwd_data1_o),
+    .s1(current_fwd_data1),
     .out(ALU_src1)
 );
 Mux2to1 #(.size(32)) m_ALU_SRC2_MUX(
     .sel(ALU_sel2_o),
-    .s0(reg_fwd_data2_o),
+    .s0(current_fwd_data2),
     .s1(imm_o),
     .out(ALU_src2)
 );
@@ -311,7 +353,7 @@ wire mem_is_sb_w = (mem_ctrl_o[2:0] == 3'b001) & mem_wr_en_o & mem_req_o;
 wire mem_is_sh_w = (mem_ctrl_o[2:0] == 3'b010) & mem_wr_en_o & mem_req_o;
 wire mem_is_sw_w = (mem_ctrl_o[2:0] == 3'b100) & mem_wr_en_o & mem_req_o;
 
-assign mem_addr_o = reg_fwd_data1_o + imm_o;
+assign mem_addr_o = current_fwd_data1 + imm_o;
 
 // Cacheable-address classification, moved here from MEM.v: same range check
 // mmu.v's d_cachable uses (mmu.v:3-4,76), duplicated as a plain combinational
@@ -327,24 +369,24 @@ always @(*) begin
     mem_mask_r = 4'b0000; mem_data_wr_r = 32'b0;
     if (mem_is_sw_w) begin
         case (mem_addr_o[1:0])
-        2'b11:   mem_data_wr_r = {reg_fwd_data2_o[7:0], 24'h0};
-        2'b10:   mem_data_wr_r = {reg_fwd_data2_o[15:0], 16'h0};
-        2'b01:   mem_data_wr_r = {reg_fwd_data2_o[23:0], 8'h0};
-        2'b00:   mem_data_wr_r = reg_fwd_data2_o;
+        2'b11:   mem_data_wr_r = {current_fwd_data2[7:0], 24'h0};
+        2'b10:   mem_data_wr_r = {current_fwd_data2[15:0], 16'h0};
+        2'b01:   mem_data_wr_r = {current_fwd_data2[23:0], 8'h0};
+        2'b00:   mem_data_wr_r = current_fwd_data2;
         endcase
     end else if (mem_is_sh_w) begin
         case (mem_addr_o[1:0])
-        2'b11:   mem_data_wr_r = {reg_fwd_data2_o[7:0], 24'h0};
-        2'b10:   mem_data_wr_r = {reg_fwd_data2_o[15:0], 16'h0};
-        2'b01:   mem_data_wr_r = {8'h0, reg_fwd_data2_o[15:0], 8'h0};
-        2'b00:   mem_data_wr_r = {16'h0, reg_fwd_data2_o[15:0]};
+        2'b11:   mem_data_wr_r = {current_fwd_data2[7:0], 24'h0};
+        2'b10:   mem_data_wr_r = {current_fwd_data2[15:0], 16'h0};
+        2'b01:   mem_data_wr_r = {8'h0, current_fwd_data2[15:0], 8'h0};
+        2'b00:   mem_data_wr_r = {16'h0, current_fwd_data2[15:0]};
         endcase
     end else if (mem_is_sb_w) begin
         case (mem_addr_o[1:0])
-        2'b11:   mem_data_wr_r = {reg_fwd_data2_o[7:0], 24'h0};
-        2'b10:   mem_data_wr_r = {{8'h0, reg_fwd_data2_o[7:0]}, 16'h0};
-        2'b01:   mem_data_wr_r = {{16'h0, reg_fwd_data2_o[7:0]}, 8'h0};
-        2'b00:   mem_data_wr_r = {24'h0, reg_fwd_data2_o[7:0]};
+        2'b11:   mem_data_wr_r = {current_fwd_data2[7:0], 24'h0};
+        2'b10:   mem_data_wr_r = {{8'h0, current_fwd_data2[7:0]}, 16'h0};
+        2'b01:   mem_data_wr_r = {{16'h0, current_fwd_data2[7:0]}, 8'h0};
+        2'b00:   mem_data_wr_r = {24'h0, current_fwd_data2[7:0]};
         endcase
     end
 
@@ -385,7 +427,7 @@ wire bypass_done;
 BypassUnit m_BypassUnit(
     .bypass_sel(bypass_sel_o),
     .imm(imm_o),
-    .reg_data1(reg_fwd_data1_o),
+    .reg_data1(current_fwd_data1),
     .result_o(bypass_o)
 );
 assign bypass_done = bypass_start;
@@ -396,8 +438,8 @@ BranchUnit m_Branch(
     .is_br(is_br_o),
     .is_j(is_j_o),
     .cmp_op(cmp_op_o),
-    .reg_rd_data1(reg_fwd_data1_o),
-    .reg_rd_data2(reg_fwd_data2_o),
+    .reg_rd_data1(current_fwd_data1),
+    .reg_rd_data2(current_fwd_data2),
 
     .br_taken(br_taken_o)
 );

@@ -61,6 +61,14 @@ wire is_call   = id_valid & (is_jal | is_jalr) & rd_is_link;
 wire is_return = id_valid & is_jalr & rs1_is_link & ~rd_is_link;
 
 wire fire = en & ~clear;
+// The stack itself updates on clear_nf only (clear without this cycle's EX
+// redirect): the stack is a hint, since EX checks every RAS-predicted target
+// (EX_jalr_mispredicted in Backend_top.v) and redirects on a mismatch, so a
+// push / pop by a wrong-path instruction that the redirect squashes can only
+// cost a later misprediction, never a wrong result. This keeps the branch
+// resolution (forwarding -> compare -> redirect) off the stack's enables.
+// predict_valid_o still uses the full clear.
+wire fire_upd = en & ~clear_nf;
 
 assign predict_valid_o = fire & is_return & (sp != {PTR_W{1'b0}});
 assign predict_nf_o    = en & ~clear_nf & is_return & (sp != {PTR_W{1'b0}});
@@ -69,7 +77,7 @@ assign predict_pc_o    = stack[sp - 1'b1];
 always @(posedge clk or negedge rst_n) begin
     if (~rst_n) begin
         sp <= {PTR_W{1'b0}};
-    end else if (fire) begin
+    end else if (fire_upd) begin
         if (is_call) begin
             // Silently saturate on overflow (deeper call nesting than
             // DEPTH): the newest call's return address is simply not

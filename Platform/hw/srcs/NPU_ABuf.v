@@ -72,6 +72,13 @@ module NPU_ABuf #(
       assign a_row   = q_b;
       for (ab = 0; ab < 4; ab = ab + 1) begin : g_abank
         reg  [31:0]     mem [0:(1<<A_AW)-1];
+`ifndef SYNTHESIS
+        // simulation: start at 0 like the FPGA's BRAM after configuration.
+        // With ROWS = 20 the array reads A bytes past K (they meet zero
+        // weights, b_zero); never written, they would be x and x * 0 = x.
+        integer zi;
+        initial for (zi = 0; zi < (1 << A_AW); zi = zi + 1) mem[zi] = 32'd0;
+`endif
         // bank ab: a_we at bank ab, a_we2 at the odd bank after an even
         // a_waddr, or l_we (never the same bank)
         wire            we1   = a_we && (a_waddr[1:0] == ab);
@@ -97,8 +104,17 @@ module NPU_ABuf #(
       // words W and W + 1 of every lane in one cycle; the gearbox takes
       // lanes a_phase .. a_phase + ROWS / 4 - 1 of the 8 (bytes past the
       // row's KPAD meet zero weights: b_zero)
-      wire [A_AW-2:0] rd_hi  = a_rd_mux[A_AW-1:1];
-      wire [A_AW-2:0] rd_ev  = rd_hi + a_rd_mux[0];     // even half: W or W + 1
+      // (the sums for both sources, then the mux: ew_gnt_b comes late, from
+      // the EW issue logic, and used to sit in front of the even half's
+      // incrementer; the address is the same)
+      wire [A_AW-2:0] ew_hi  = ew_rd_addr[A_AW-1:1];
+      // (keep: Vivado's resource sharing otherwise folds the two sums back
+      // into one incrementer behind the mux)
+      (* keep = "true" *) wire [A_AW-2:0] ew_ev = ew_hi + ew_rd_addr[0];
+      wire [A_AW-2:0] ar_hi  = a_rd_addr[A_AW-1:1];
+      (* keep = "true" *) wire [A_AW-2:0] ar_ev = ar_hi + a_rd_addr[0];
+      wire [A_AW-2:0] rd_hi  = ew_gnt_b ? ew_hi : ar_hi;  // = a_rd_mux[A_AW-1:1]
+      wire [A_AW-2:0] rd_ev  = ew_gnt_b ? ew_ev : ar_ev;  // even half: W or W + 1
       reg  [255:0]    q_b;                              // {lane, half}: q_b[64 * lane + 32 * half]
       reg  [255:0]    q_a;
       reg             w0_b, w0_a;                       // W odd
@@ -107,6 +123,13 @@ module NPU_ABuf #(
         localparam integer LN = ab / 2;                 // lane
         localparam integer HF = ab % 2;                 // word parity
         reg  [31:0]     mem [0:(1<<(A_AW-1))-1];
+`ifndef SYNTHESIS
+        // simulation: start at 0 like the FPGA's BRAM after configuration.
+        // With ROWS = 20 the array reads A bytes past K (they meet zero
+        // weights, b_zero); never written, they would be x and x * 0 = x.
+        integer zi;
+        initial for (zi = 0; zi < (1 << (A_AW-1)); zi = zi + 1) mem[zi] = 32'd0;
+`endif
         wire            we1   = a_we && (a_waddr[1:0] == LN) && (a_waddr[2] == HF);
         wire            we2   = (LN % 2 == 1) && a_we2 && (a_waddr[1:0] == LN - 1) && (a_waddr[2] == HF);
         wire            wel   = l_we && (l_waddr[1:0] == LN) && (l_waddr[2] == HF);

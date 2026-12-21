@@ -117,16 +117,46 @@ module NPU_TileReader #(
   reg [FIFO_AW+1:0]    reserved_r;              // FIFO words requested, not popped
 
   wire [6:0]           to_boundary  = MAX_BEATS - {1'b0, is_word_r[5:0]};
-  wire [6:0]           burst_beats  = (is_words_left_r < {{(SEG_W-7){1'b0}}, to_boundary}) ?
+  wire [6:0]           burst_c      = (is_words_left_r < {{(SEG_W-7){1'b0}}, to_boundary}) ?
                                       is_words_left_r[6:0] : to_boundary;
-  wire                 credit_ok    = (reserved_r + {{(FIFO_AW-5){1'b0}}, burst_beats}) <= DEPTH;
+  wire                 credit_c     = (reserved_r + {{(FIFO_AW-5){1'b0}}, burst_c}) <= DEPTH;
+  // The burst length and the FIFO credit are registered (burst_r, credit_r)
+  // and a request goes out the cycle after they are computed (calc_v_r), so
+  // the boundary / length / credit arithmetic is off the request handshake
+  // and the address registers' enables. calc_v_r is 1 only after a cycle
+  // without a request and without a segment set-up: is_word_r and
+  // is_words_left_r have not changed since, so burst_r is this cycle's
+  // value, and reserved_r has only gone down (pops), so credit_r is safe.
+  // A burst is up to 64 beats: the extra cycle per request costs ~nothing.
+  reg  [6:0]           burst_r;
+  reg                  credit_r, calc_v_r;
+  wire [6:0]           burst_beats  = burst_r;
+  wire                 credit_ok    = credit_r;
   wire [31:0]          is_seg_end   = is_seg_addr_r + {{(32-SEG_W){1'b0}}, seg_len_r} - 32'd1;
 
-  assign rd_req_valid      = busy_r && !is_seg_load_r && (is_words_left_r != 0) && credit_ok;
+  assign rd_req_valid      = busy_r && !is_seg_load_r && calc_v_r && (is_words_left_r != 0) && credit_ok;
   assign rd_req_byte_addr  = {is_word_r, 2'b00};
   assign rd_req_beat_count = {1'b0, burst_beats};
 
   wire                 req_fire = rd_req_valid && rd_req_ready;
+
+  always @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      burst_r  <= 7'd0;
+      credit_r <= 1'b0;
+      calc_v_r <= 1'b0;
+    end
+    else begin
+      burst_r  <= burst_c;
+      credit_r <= credit_c;
+      calc_v_r <= busy_r && !is_seg_load_r && !req_fire;
+    end
+  end
+`ifndef SYNTHESIS
+  // simulation: a request's registered length / credit equal the live ones
+  always @(posedge clk) if (rst_n && rd_req_valid && (burst_r !== burst_c || !credit_c))
+    $display("TILEREADER REG MISMATCH t=%0t burst %0d/%0d credit %b", $time, burst_r, burst_c, credit_c);
+`endif
 
   // ---------------- beat FIFO ----------------
   reg [31:0]           fifo [0:DEPTH-1];

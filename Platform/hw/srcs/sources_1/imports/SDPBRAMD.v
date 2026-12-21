@@ -21,7 +21,14 @@
 
 
 module SDPBRAMD #(
-    parameter ADDR_WIDTH = 9
+    parameter ADDR_WIDTH = 9,
+    // WR_DELAY = 1: the write (we / waddr / din) is registered and done one
+    // cycle later. A read of that word in the cycle of the delayed write
+    // gets it through the bypass below (the same path as a same-cycle write
+    // without the delay), and later reads find it in the RAM, so reads see
+    // the same data as with WR_DELAY = 0; the write enables leave the
+    // request's own cycle.
+    parameter WR_DELAY = 0
 )(
     input wire clk,
     input wire [3:0] we,
@@ -43,23 +50,43 @@ module SDPBRAMD #(
         end
     end
 
+    // write port: the request itself, or the request one cycle later
+    wire [3:0]            w_we;
+    wire [ADDR_WIDTH-1:0] w_addr;
+    wire [31:0]           w_din;
+    generate
+        if (WR_DELAY) begin : g_wd
+            reg [3:0]            we_d = 4'b0000;
+            reg [ADDR_WIDTH-1:0] waddr_d = 0;
+            reg [31:0]           din_d = 32'd0;
+            always @(posedge clk) begin
+                we_d    <= we;
+                waddr_d <= waddr;
+                din_d   <= din;
+            end
+            assign w_we = we_d;  assign w_addr = waddr_d;  assign w_din = din_d;
+        end else begin : g_wn
+            assign w_we = we;    assign w_addr = waddr;    assign w_din = din;
+        end
+    endgenerate
+
     reg [31:0] ram_dout;
     always @(posedge clk) begin
-        if (we[0]) ram[waddr][7:0]   <= din[7:0];
-        if (we[1]) ram[waddr][15:8]  <= din[15:8];
-        if (we[2]) ram[waddr][23:16] <= din[23:16];
-        if (we[3]) ram[waddr][31:24] <= din[31:24];
-        
+        if (w_we[0]) ram[w_addr][7:0]   <= w_din[7:0];
+        if (w_we[1]) ram[w_addr][15:8]  <= w_din[15:8];
+        if (w_we[2]) ram[w_addr][23:16] <= w_din[23:16];
+        if (w_we[3]) ram[w_addr][31:24] <= w_din[31:24];
+
         ram_dout <= ram[raddr]; 
     end
 
     reg [3:0] bypass_we;
     reg [31:0] bypass_din;
-    
+
     always @(posedge clk) begin
-        if (waddr == raddr) begin
-            bypass_we <= we;
-            bypass_din <= din;
+        if (w_addr == raddr) begin
+            bypass_we <= w_we;
+            bypass_din <= w_din;
         end else begin
             bypass_we <= 4'b0000;
         end

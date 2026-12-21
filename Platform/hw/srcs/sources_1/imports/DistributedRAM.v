@@ -21,7 +21,12 @@
 
 module DistributedRAM #(
     parameter DATA_WIDTH = 1,
-    parameter ADDR_WIDTH = 8
+    parameter ADDR_WIDTH = 8,
+    // WR_DELAY = 1: the write is registered and lands one cycle later; a read
+    // of the pending address in that cycle returns the pending data, so reads
+    // see exactly what they would with WR_DELAY = 0. It takes the logic in
+    // front of we/a/d off the RAM's write-enable timing.
+    parameter WR_DELAY   = 0
 )(
     input  wire                    clk,
     input  wire                    we,
@@ -42,12 +47,24 @@ module DistributedRAM #(
         end
     end
 
-    always @(posedge clk) begin
-        if (we) begin
-            ram[a] <= d;
+    generate if (WR_DELAY) begin : g_wd
+        reg                  we_d = 1'b0;
+        reg [ADDR_WIDTH-1:0] a_d  = {ADDR_WIDTH{1'b0}};
+        reg [DATA_WIDTH-1:0] d_d  = {DATA_WIDTH{1'b0}};
+        always @(posedge clk) begin
+            we_d <= we;
+            a_d  <= a;
+            d_d  <= d;
+            if (we_d) ram[a_d] <= d_d;
         end
-    end
-
-    assign spo = ram[a];
+        assign spo = (we_d && a_d == a) ? d_d : ram[a];
+    end else begin : g_nd
+        always @(posedge clk) begin
+            if (we) begin
+                ram[a] <= d;
+            end
+        end
+        assign spo = ram[a];
+    end endgenerate
 
 endmodule

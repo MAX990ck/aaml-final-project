@@ -32,7 +32,9 @@ module dcache_pro(
     input cpu_req_rd,
 	output reg [31:0]cpu_data_o,
     output dcache_rdy_o,
-	output reg dcache_data_vld_o,
+	
+	output dcache_data_vld_o,
+
 	output reg [1:0]d_exception,
 	output hit_o, // combinational hit/miss for this cycle's request -- for the future MEM stage's hit=no-stall/miss=stall logic
 	
@@ -73,7 +75,10 @@ module dcache_pro(
 );  
     
     // cpu valid
+	
 	reg data_vld;
+	reg lookup_vld;          // LOOKUP's answer, combinational
+
 	
 	// way parameter //
 	wire [17:0] tag_0,tag_1;
@@ -111,8 +116,12 @@ module dcache_pro(
     reg hold_match1;
     reg hold_wb;
 	reg hold_flush;
+	
 	reg [17:0]hold_tag0;
 	reg [17:0]hold_tag1;
+	reg hold_dty0, hold_dty1, hold_lru, hold_inv, hold_comp;
+	reg refill_way_q;        // the way a refill wrote (the response after RECOMP)
+
 	
 	// decode address
 	assign {tag_i, idx_i, word_ofs_i} = cpu_daddr_i[31:2];
@@ -120,17 +129,31 @@ module dcache_pro(
     // replacement related parameter  //
     wire lru;
 	reg do_lru;
+    
     wire is_dty = lru ? dty_1 : dty_0;
+    wire hold_isdty = hold_lru ? hold_dty1 : hold_dty0;
+
 
     // hit_miss & replacement policy //
     reg data_o_sel;
 	wire vld_0,vld_1;
-    wire match1 = vld_1 & (tag_i == tag_1);
-    wire match0 = vld_0 & (tag_i == tag_0);
+        // compare against both halves of each tag array, then select by index[8]
+    // (equal to tag_i == tag_x; keeps the 512-entry read's last mux off the
+    // compare's input)
+    wire [17:0] tag_0lo, tag_0hi, tag_1lo, tag_1hi;
+    wire eq1lo = (tag_i == tag_1lo), eq1hi = (tag_i == tag_1hi);
+    wire eq1 = cache_idx_i[8] ? eq1hi : eq1lo;
+    wire eq0 = cache_idx_i[8] ? (tag_i == tag_0hi) : (tag_i == tag_0lo);
+    wire match1 = vld_1 & eq1;
+    wire match0 = vld_0 & eq0;
 	wire match = match0 | match1;
+	
 	wire comp_mode = cpu_req_rd | cpu_req_wr;
     wire hit =  comp_mode & match;
-    assign hit_o = hit;
+    wire hold_hit = hold_comp & (hold_match0 | hold_match1);
+    // the request's hit, in its LOOKUP cycle (one cycle after the request)
+    assign hit_o = (cs == LOOKUP) & hold_hit;
+
 	
     
     // FSM parameter //
@@ -145,14 +168,25 @@ module dcache_pro(
 	parameter CL_WM = 8;        // fence.i walk: write that line to memory
 	parameter CL_WMEND = 9;     // fence.i walk: wait for the write response, then clear dirty
 	parameter CL_DONE = 10;     // fence.i walk: all 512 sets clean
+	
 	parameter INIT = 11;        // after reset: clear valid / dirty of every set
+	parameter LOOKUP = 12;      // the request's hit / miss, from the registers IDLE took
+	parameter CL_CHK = 13;      // walk: act on the set CL_SCAN read (from the scan_* registers)
+	// IDLE reads the arrays for a request and registers the result (hold_*,
+	// below); LOOKUP decides from those registers what IDLE used to decide
+	// combinationally. The tag compare then ends at a register, and the hit
+	// drives the state, the write enables and the pipeline from flip-flops.
+	// A hit still answers the cycle after the request (LOOKUP answers
+	// combinationally, IDLE used to answer through a register).
+
 	// The valid / dirty bits are LUTRAM, which a reset does not clear, so
 	// lines of the previous program survived a reset; the boot ROM's fence.i
 	// then wrote stale dirty lines over the freshly uploaded program. INIT
 	// walks the 512 sets once (512 cycles, dcache_rdy_o low), dropping every
 	// line without a write-back; the boot ROM only touches UART meanwhile.
 
-    reg [3:0]cs, ns;
+    (* fsm_encoding = "one_hot" *) reg [3:0]cs;
+    reg [3:0]ns;
 
 	// fence.i whole-cache writeback walk / NPU range walk state
 	reg [8:0]walk_idx;
@@ -160,10 +194,62 @@ module dcache_pro(
 	reg [17:0]walk_tag;
 	reg walk_rng;            // 1: NPU range walk, 0: fence.i (every line)
 	reg walk_inv;            // NPU flush: invalidate the lines in range
-	wire walk_in0 = vld_0 & (~walk_rng | ({tag_0, walk_idx} >= walk_lo_i) & ({tag_0, walk_idx} < walk_hi_i));
-	wire walk_in1 = vld_1 & (~walk_rng | ({tag_1, walk_idx} >= walk_lo_i) & ({tag_1, walk_idx} < walk_hi_i));
+	// {tag, walk_idx} in [lo, hi), with the set's part done from registers:
+	// {t, i} >= {lt, li}  <=>  t >= lt + (i < li), and the same for hi, so
+	// the tag read out of the RAM only goes through an 18-bit compare
+	// (walk_idx < lo / hi index: walk_blo / walk_bhi, registers kept with
+	// walk_idx below)
+	wire [18:0] walk_tlo = {1'b0, walk_lo_i[26:9]} + walk_blo;
+	wire [18:0] walk_thi = {1'b0, walk_hi_i[26:9]} + walk_bhi;
+`ifndef SYNTHESIS
+	// simulation: the kept flags equal the direct compare in every scan cycle
+	integer walk_scan_n = 0;
+	always @(posedge clk) if (rst_n && cs == CL_SCAN) begin
+		walk_scan_n = walk_scan_n + 1;
+		if (walk_blo !== (walk_idx < walk_lo_i[8:0]) || walk_bhi !== (walk_idx < walk_hi_i[8:0]))
+			$display("[dcache] WALK FLAG MISMATCH idx %0d lo %h hi %h", walk_idx, walk_lo_i, walk_hi_i);
+	end
+	always @(posedge clk) if (rst_n && cs == CL_DONE && walk_rng)
+		$display("[dcache] range walk done (lo %h hi %h, %0d scan cycles so far)", walk_lo_i, walk_hi_i, walk_scan_n);
+`endif
+	wire walk_in0 = vld_0 & (~walk_rng | ({1'b0, tag_0} >= walk_tlo) & ({1'b0, tag_0} < walk_thi));
+	wire walk_in1 = vld_1 & (~walk_rng | ({1'b0, tag_1} >= walk_tlo) & ({1'b0, tag_1} < walk_thi));
 	wire walk_dty0 = walk_in0 & dty_0;
 	wire walk_dty1 = walk_in1 & dty_1;
+	// The walk is pipelined: CL_SCAN reads set walk_idx and registers what it
+	// found (scan_*, scan_idx_r), and decides on the set it read the cycle
+	// before. The tag RAM -> range compare path then ends at these registers
+	// instead of the state machine and the write enables. A set with work
+	// (a dirty line in range, or with walk_inv a line in range) sends the
+	// walk back to it (walk_idx <= scan_idx_r) and through CL_CHK, which acts
+	// at that index as CL_SCAN used to; other sets cost one cycle as before.
+	// The last set (511) always goes through CL_CHK.
+	reg scan_dty0, scan_dty1, scan_in0, scan_in1;
+	reg [17:0] scan_tag0, scan_tag1;
+	reg scan_v_r;                // scan_* hold the set read the cycle before
+	reg [8:0] scan_idx_r;
+	reg scan_blo_r, scan_bhi_r;  // walk_blo / walk_bhi of scan_idx_r
+	reg walk_blo, walk_bhi;      // walk_idx < lo / hi index (kept with walk_idx)
+	wire scan_act = scan_v_r & (scan_dty0 | scan_dty1 | (walk_inv & (scan_in0 | scan_in1)));
+	always @(posedge clk) if (cs == CL_SCAN && !scan_act) begin
+		scan_dty0  <= walk_dty0;
+		scan_dty1  <= walk_dty1;
+		scan_in0   <= walk_in0;
+		scan_in1   <= walk_in1;
+		scan_tag0  <= tag_0;
+		scan_tag1  <= tag_1;
+		scan_idx_r <= walk_idx;
+		scan_blo_r <= walk_blo;
+		scan_bhi_r <= walk_bhi;
+	end
+	always @(posedge clk or negedge rst_n) begin
+		if (!rst_n) scan_v_r <= 1'b0;
+		else        scan_v_r <= (cs == CL_SCAN) && !scan_act && (walk_idx != 9'd511);
+	end
+`ifndef SYNTHESIS
+	always @(posedge clk) if (rst_n && cs == CL_CHK && scan_idx_r !== walk_idx)
+		$display("[dcache] WALK CHK INDEX MISMATCH scan %0d walk %0d", scan_idx_r, walk_idx);
+`endif
 	assign clean_done_o = (cs == CL_DONE) & ~walk_rng;
 	assign walk_done_o  = (cs == CL_DONE) &  walk_rng;
 
@@ -183,18 +269,38 @@ module dcache_pro(
 			walk_idx <= 0;
 			walk_way <= 0;
 			walk_tag <= 0;
+			walk_blo <= 0;
+			walk_bhi <= 0;
 		end
-		else if(cs == IDLE)
+		else if(cs == IDLE)begin
 			walk_idx <= 0;
+			walk_blo <= (9'd0 < walk_lo_i[8:0]);
+			walk_bhi <= (9'd0 < walk_hi_i[8:0]);
+		end
 		else if(cs == INIT)
 			walk_idx <= walk_idx + 1;
 		else if(cs == CL_SCAN)begin
-			if(walk_dty0 | walk_dty1)begin
-				walk_way <= ~walk_dty0;
-				walk_tag <= walk_dty0 ? tag_0 : tag_1;
+			if(scan_act)begin                // back to the set with work
+				walk_idx <= scan_idx_r;
+				walk_blo <= scan_blo_r;
+				walk_bhi <= scan_bhi_r;
 			end
-			else
+			else if(walk_idx != 9'd511)begin
 				walk_idx <= walk_idx + 1;
+				walk_blo <= ({1'b0, walk_idx} + 10'd1 < {1'b0, walk_lo_i[8:0]});
+				walk_bhi <= ({1'b0, walk_idx} + 10'd1 < {1'b0, walk_hi_i[8:0]});
+			end
+		end
+		else if(cs == CL_CHK)begin
+			if(scan_dty0 | scan_dty1)begin
+				walk_way <= ~scan_dty0;
+				walk_tag <= scan_dty0 ? scan_tag0 : scan_tag1;
+			end
+			else begin
+				walk_idx <= walk_idx + 1;
+				walk_blo <= ({1'b0, walk_idx} + 10'd1 < {1'b0, walk_lo_i[8:0]});
+				walk_bhi <= ({1'b0, walk_idx} + 10'd1 < {1'b0, walk_hi_i[8:0]});
+			end
 		end
 	end
     //reg skip_wb;
@@ -212,8 +318,15 @@ module dcache_pro(
 			hold_flush       <= 0;
 			hold_wb          <= 0;
 			hold_mask        <= 0;
-			hold_match0      <= 0;
-            hold_match1      <= 0;end
+			
+            hold_match0      <= 0;
+            hold_match1      <= 0;
+            hold_dty0        <= 0;
+            hold_dty1        <= 0;
+            hold_lru         <= 0;
+            hold_inv         <= 0;
+            hold_comp        <= 0;end
+
 		else if(cs == IDLE)begin 
 			hold_tag0        <= tag_0;
 			hold_tag1        <= tag_1;
@@ -225,8 +338,15 @@ module dcache_pro(
 			hold_flush       <=  flush_i;
             hold_wb          <=  writeback_i;
             hold_mask        <=  mask_i; 
+            
             hold_match0      <= match0;
-            hold_match1      <= match1;end
+            hold_match1      <= match1;
+            hold_dty0        <= dty_0;
+            hold_dty1        <= dty_1;
+            hold_lru         <= lru;
+            hold_inv         <= invalidate_i;
+            hold_comp        <= comp_mode;end
+
     end
     
     // state control //
@@ -241,18 +361,24 @@ module dcache_pro(
     always@(*)begin
         ns = IDLE;
 		case(cs)
+			
 			IDLE :  if(clean_all_i | walk_i)
 						ns = CL_SCAN;
-					else if(flush_i | writeback_i)begin
-						ns = (match1 & dty_1 | match0 & dty_0) ? WM : IDLE;
+					else if(flush_i | writeback_i | invalidate_i | comp_mode)
+						ns = LOOKUP;
+					else
+						ns = IDLE;
+			LOOKUP: if(hold_flush | hold_wb)begin
+						ns = (hold_match1 & hold_dty1 | hold_match0 & hold_dty0) ? WM : IDLE;
 					end
-					else if(invalidate_i | hit | !comp_mode ) begin
+					else if(hold_inv | hold_hit | !hold_comp ) begin
 						ns = IDLE;
 					end
-					else if(is_dty)
+					else if(hold_isdty)
 						ns = WM;
 					else
 						ns = RM;
+
 			WM : 	if(wm_rdy)
 						ns = WMEND;
 					else
@@ -276,7 +402,8 @@ module dcache_pro(
 			RECOMP: begin
 			            ns = IDLE;
 			        end               
-			CL_SCAN:if(walk_dty0 | walk_dty1)
+			CL_SCAN:ns = (scan_act | (walk_idx == 9'd511)) ? CL_CHK : CL_SCAN;
+			CL_CHK: if(scan_dty0 | scan_dty1)
 						ns = CL_WM;
 					else if(walk_idx == 9'd511)
 						ns = CL_DONE;
@@ -300,8 +427,11 @@ module dcache_pro(
 	end
 
     always@(*)begin
+		
 		data_vld = 0;
+		lookup_vld = 0;
         do_lru = 0;
+
         vld_i = 0;
         wr_vld = 2'b00;
         cpu_wr = 2'b00;
@@ -310,25 +440,29 @@ module dcache_pro(
         mem_wr = 2'b00;
         {exception_saf,exception_laf} = 0;
 		case(cs)
-			IDLE :  if(flush_i | writeback_i)begin
-						wr_vld = flush_i ? {match1& ~dty_1,match0& ~dty_0} : 2'b00;
-						data_vld = ns == IDLE;
+			
+			LOOKUP: if(hold_flush | hold_wb)begin
+						wr_vld = hold_flush ? {hold_match1 & ~hold_dty1, hold_match0 & ~hold_dty0} : 2'b00;
+						lookup_vld = ~(hold_match1 & hold_dty1 | hold_match0 & hold_dty0);   // = (ns == IDLE), from registers only
 					end
-					else if(invalidate_i) begin
-                        wr_vld = {match1,match0};
-						wr_dty = {match1,match0};
-						data_vld = 1;
+					else if(hold_inv) begin
+                        wr_vld = {hold_match1,hold_match0};
+						wr_dty = {hold_match1,hold_match0};
+						lookup_vld = 1;
 					end
+
 					// else if(writeback_i) begin
 						// ns = (match1 & dty_1 | match0 & dty_0) ? WM : IDLE;
 					// end
-					else if(hit)begin
+					
+					else if(hold_hit)begin
 						do_lru = 1;
-						cpu_wr = {cpu_req_wr & match1,cpu_req_wr & match0};
-						dty_i = cpu_req_wr;
+						cpu_wr = {hold_cpu_wr & hold_match1, hold_cpu_wr & hold_match0};
+						dty_i = hold_cpu_wr;
 						wr_dty = cpu_wr;
-						data_vld = 1;
+						lookup_vld = 1;
 					end
+
 			WMEND: 	if(wm_complete & wm_success)begin //update cache block&status
 						wr_dty = (hold_wb | hold_flush) ? {hold_match1, hold_match0} : {lru, ~lru};//lru ? 2'b10 : 2'b01;
 						wr_vld = {hold_match1 & hold_flush, hold_match0 & hold_flush};
@@ -345,9 +479,9 @@ module dcache_pro(
 					end
 				    else if(rm_complete & ~rm_success)
 				        {exception_saf,exception_laf} = {hold_cpu_wr,~hold_cpu_wr};
-			CL_SCAN: if(~(walk_dty0 | walk_dty1))begin   // set done: invalidate its lines in range (NPU flush)
-						wr_vld = {walk_in1 & walk_inv, walk_in0 & walk_inv};
-						wr_dty = {walk_in1 & walk_inv, walk_in0 & walk_inv};
+			CL_CHK: if(~(scan_dty0 | scan_dty1))begin   // set done: invalidate its lines in range (NPU flush)
+						wr_vld = {scan_in1 & walk_inv, scan_in0 & walk_inv};
+						wr_dty = {scan_in1 & walk_inv, scan_in0 & walk_inv};
 					end
 			CL_WMEND: if(wm_complete)   // clear dirty even on a failed write, so the walk always terminates
 						wr_dty = {walk_way, ~walk_way};
@@ -377,63 +511,49 @@ module dcache_pro(
 
     
 	// Define cache input
+	// IDLE takes this cycles CPU request; every other state reads a held
+	// register. With the one-hot state the CPU address reaches the tag / valid
+	// arrays through one LUT (st_idle ? cpu : held), not a state decode first.
+	wire st_idle = (cs == IDLE);
+	// st_walk as its own register (= cs is a walk state), so the index and
+	// tag muxes are one LUT: idle ? cpu : (walk ? walk : held)
+	reg  sel_walk_q;
+	always@(posedge clk or negedge rst_n)begin
+		if(!rst_n)
+			sel_walk_q <= 1'b1;   // cs resets to INIT
+		else
+			sel_walk_q <= (ns == CL_SCAN) | (ns == CL_CHK) | (ns == CL_WM) | (ns == CL_WMEND) | (ns == INIT);
+	end
+	wire st_walk = sel_walk_q;
+	
+	wire st_rec  = (cs == RECOMP) | (cs == LOOKUP);
+
 	always@(*)begin
-		if(cs == IDLE)begin
+		cache_mem_data_i = rm_data;
+		if(st_idle)begin
 			cache_tag_i = tag_i;
 			cache_idx_i = idx_i;
 			cache_ofs_i = word_ofs_i;
 			cache_mask = mask_i;
-			cache_mem_data_i = rm_data;
 			cache_cpu_data_i = cpu_data_i;end
-		else if(cs == WM)begin //RO cache, tag & data
-			cache_tag_i = hold_tag_i;
-			cache_idx_i = hold_idx_i;
-			cache_ofs_i = 0;
-			cache_mask = 0;
-			cache_mem_data_i = rm_data;
-			cache_cpu_data_i = 0;end
-		else if(cs == WMEND)begin
-			cache_tag_i = hold_tag_i;
-			cache_idx_i = hold_idx_i;
-			cache_ofs_i = 0;
-			cache_mem_data_i = rm_data;
-			cache_mask = 0;
-			cache_cpu_data_i = 0;end
-		else if(cs == RM)begin
-			cache_tag_i = hold_tag_i;
-			cache_idx_i = hold_idx_i;
-			cache_ofs_i = 0;
-			cache_mem_data_i = rm_data;
-			cache_mask = 0;
-			cache_cpu_data_i = 0;end
-		else if(cs == RMEND)begin
-			cache_tag_i = hold_tag_i;
-			cache_idx_i = hold_idx_i;
-			cache_ofs_i = 0;
-			cache_mask = 0;
-			cache_mem_data_i = rm_data;
-			cache_cpu_data_i = 0;end	
-		else if(cs == CL_SCAN || cs == CL_WM || cs == CL_WMEND || cs == INIT)begin
+		else if(st_walk)begin
 			cache_tag_i = walk_tag;
 			cache_idx_i = walk_idx;
 			cache_ofs_i = 0;
 			cache_mask = 0;
-			cache_mem_data_i = rm_data;
 			cache_cpu_data_i = 0;end
-		else if(cs == RECOMP)begin
+		else if(st_rec)begin
 			cache_tag_i = hold_tag_i;
 			cache_idx_i = hold_idx_i;
 			cache_ofs_i = hold_word_ofs;
 			cache_mask = hold_mask;
-			cache_mem_data_i = rm_data;
 			cache_cpu_data_i = hold_data_i;end
-		else begin
-			cache_tag_i = 0;
-			cache_idx_i = 0;
+		else begin   // WM, WMEND, RM, RMEND (EXC is never entered)
+			cache_tag_i = hold_tag_i;
+			cache_idx_i = hold_idx_i;
 			cache_ofs_i = 0;
 			cache_mask = 0;
-			cache_mem_data_i = rm_data;
-			cache_cpu_data_i = 0;end	
+			cache_cpu_data_i = 0;end
 	end
 	
 	
@@ -477,16 +597,31 @@ module dcache_pro(
 			// data_o_sel <= match1;
     // end
     
+    
+    // the load data's way, from registers: the LOOKUP hit's match, or after a
+    // refill (RECOMP answers the next cycle) the way the refill wrote
+    wire data_sel1 = (cs == LOOKUP) ? hold_match1 : refill_way_q;
     always@(*)begin
-            cpu_data_o = match1 ? cpu_data_o1 : cpu_data_o0;
+        cpu_data_o = data_sel1 ? cpu_data_o1 : cpu_data_o0;
     end
+
 	
+	
+	reg data_vld_q;
 	always@(posedge clk or negedge rst_n)begin
 		if(!rst_n)
-			dcache_data_vld_o <= 0;
+			data_vld_q <= 0;
 		else
-			dcache_data_vld_o <= data_vld; 
+			data_vld_q <= data_vld;
 	end
+	assign dcache_data_vld_o = data_vld_q | lookup_vld;
+	always@(posedge clk or negedge rst_n)begin
+		if(!rst_n)
+			refill_way_q <= 0;
+		else if(cs == RMEND)
+			refill_way_q <= lru;
+	end
+
     
 
     
@@ -511,7 +646,9 @@ module dcache_pro(
         .mem_data_o(mem_data_o0),
         .vld_o(vld_0),
         .dty_o(dty_0),
-        .tag_o(tag_0)
+                .tag_o(tag_0),
+        .tag_lo_o(tag_0lo),
+        .tag_hi_o(tag_0hi)
     );
     
     way_32Bx512 way1(
@@ -532,6 +669,8 @@ module dcache_pro(
         .mem_data_o(mem_data_o1),
         .vld_o(vld_1),
         .dty_o(dty_1),
-        .tag_o(tag_1)
+                .tag_o(tag_1),
+        .tag_lo_o(tag_1lo),
+        .tag_hi_o(tag_1hi)
     );
 endmodule

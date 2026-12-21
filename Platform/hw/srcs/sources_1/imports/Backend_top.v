@@ -83,6 +83,7 @@ wire [31:0] EX_jalr_target_out;
 wire EX_is_impl_out, EX_reg_wr_en_out, EX_mem_rd_en_out, EX_mem_wr_en_out;
 wire EX_is_MUL_DIV_out, EX_is_csr_out, EX_is_npu_out;
 wire [31:0] EX_inst_out, EX_imm_out, EX_fwd_data1, EX_fwd_data2;
+wire [31:0] EX_cur_data1, EX_cur_data2;
 wire [4:0]  EX_rd_out, EX_rs1_out, EX_rs2_out, EX_rs3_out;
 wire [2:0]  EX_reg_w_sel_out, EX_cmp_op_out, EX_MUL_DIV_ctrl_out;
 wire [3:0]  EX_mem_ctrl_out, EX_ALU_ctrl_out;
@@ -98,6 +99,7 @@ wire        EX_mem_cacheable_out;
 wire        MEM_reg_wr_en, MEM_mem_rd_en;
 wire [31:0] MEM_result;
 wire [4:0]  MEM_rd;
+wire [1:0]  fwd_sel1_q, fwd_sel2_q;   // registered forwarding selects (see below)
 
 wire ID_reads_pending_load;
 wire mem_pending_now_or_soon, buffer_valid, buffer_pending_now_or_soon;
@@ -176,12 +178,33 @@ wire ras_predict_nf;
 
 // redirect_flush | ras_predict_valid, with the flush kept out of the RAS's
 // cone (ras_predict_valid is 0 whenever redirect_flush is 1)
-assign redirect_valid_o = redirect_flush | ras_predict_nf;
-assign redirect_pc_o    = redirect_flush
-    ? (control_mispredict ? control_next_pc : EX_pc_p4_out)
-    : ras_predict_pc;
 
-assign invalidate_o = fencei_flush;
+// The EX redirect (mispredict / fence.i) reaches the frontend through a
+// register, one cycle after EX resolves it: the frontend's fetch PC, I-bus
+// and instruction buffer no longer sit behind EX's forwarding and branch
+// compare. The backend squashes ID in that cycle as well (PipelineCtrl:
+// redirect_q_i), so the one extra wrong-path fetch never executes; a
+// mispredict costs one cycle more. The RAS redirect (from ID) stays direct:
+// ID holds a bubble in the cycle after a flush, so the two never meet.
+reg        redirect_q;
+reg [31:0] redirect_pc_q;
+reg        invalidate_q;
+always @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+        redirect_q    <= 1'b0;
+        redirect_pc_q <= 32'd0;
+        invalidate_q  <= 1'b0;
+    end else begin
+        redirect_q    <= redirect_flush;
+        redirect_pc_q <= control_mispredict ? control_next_pc : EX_pc_p4_out;
+        invalidate_q  <= fencei_flush;
+    end
+end
+assign redirect_valid_o = redirect_q | ras_predict_nf;
+assign redirect_pc_o    = redirect_q ? redirect_pc_q : ras_predict_pc;
+
+assign invalidate_o = invalidate_q;
+
 
 // fence.i redirects/invalidates the I-cache from EX, but the stored code may still
 // sit dirty in the D-cache: block I-cache refills until MEM's clean_all walk is done.
@@ -209,7 +232,9 @@ wire        mem_fast_dispatch;       // MEM: a fast-path dispatch this cycle
 wire        dcache_hit_o;            // dcache_pro: the tag compare hits
 
 PipelineCtrl m_PipelineCtrl(
-    .redirect_flush (redirect_flush), .inst_rdy_i     (inst_rdy_i),
+    
+.redirect_flush (redirect_flush), .redirect_q_i (redirect_q), .inst_rdy_i     (inst_rdy_i),
+
     .EX_done        (EX_done), .EX_has_result  (EX_has_result),
     .mem_busy_i     (mem_pending_now_or_soon), .mem_busy_reg_i (mem_busy),
     .mem_writeback_valid_i (mem_writeback_valid),
@@ -217,7 +242,11 @@ PipelineCtrl m_PipelineCtrl(
     .mem_confirmed_hit_i (mem_confirmed_hit),
     .mem_fast_dispatch_i (mem_fast_dispatch), .dcache_hit_i (dcache_hit_o),
     .ID_load_use_hazard_i (ID_reads_pending_load),
-    .ras_redirect_valid_i (ras_predict_valid),
+    // ras_predict_nf, not ras_predict_valid (= ras_predict_nf & ~redirect_flush):
+    // ID_clear = redirect_flush | redirect_q | this, the same either way, and
+    // EX's branch compare -> redirect_flush no longer runs through the RAS
+    // logic to ID's registers
+    .ras_redirect_valid_i (ras_predict_nf),
 
     .req_inst_o (req_inst_o),
     .pc_en      (pc_en),
@@ -337,17 +366,21 @@ Exec m_EX(
     .rs1_i            (decode_rs1), .rs2_i            (decode_rs2), .rs3_i            (decode_rs3),
     .reg_wr_en_i      (reg_wr_en), .reg_w_sel_i      (reg_w_sel), .mem_rd_en_i      (mem_rd_en),
     .mem_wr_en_i      (mem_wr_en), .mem_ctrl_i       (mem_ctrl), .is_j_i           (is_j),
-    .is_br_i          (is_br), .ras_predicted_i (ras_predict_valid), .ras_predicted_pc_i (ras_predict_pc),
+    // (ras_predict_nf: EX captures it only with EX_en & ~EX_clear, when
+    // redirect_flush is 0 and the two are equal)
+    .is_br_i          (is_br), .ras_predicted_i (ras_predict_nf), .ras_predicted_pc_i (ras_predict_pc),
     .jalr_target_valid_i (id_jalr_target_valid), .jalr_target_i (id_jalr_target),
     .cmp_op_i         (cmp_op), .ALU_sel1_i       (ALU_sel1),
     .ALU_sel2_i       (ALU_sel2), .ALU_ctrl_i       (ALU_ctrl), .is_MUL_DIV_i     (is_MUL_DIV),
     .MUL_DIV_ctrl_i   (MUL_DIV_ctrl), .csr_addr_i       (decode_csr_addr), .is_csr_i         (is_csr),
     .is_npu_i         (is_npu), .bypass_sel_i     (bypass_sel), .fetch_invalid_i  (fetch_invalid),
     .MEM_rd_i         (MEM_rd), .MEM_reg_wr_en_i  (MEM_reg_wr_en), .MEM_fwd_data_i   (MEM_result),
+    .fwd_sel1_q_i     (fwd_sel1_q), .fwd_sel2_q_i     (fwd_sel2_q),
     .WB_rd_i          (WB_rd_out), .WB_reg_wr_en_i   (WB_reg_wr_en_out), .wb_data_i        (wb_data_in),
 
     .is_impl_o        (EX_is_impl_out), .pc_valid_o       (EX_pc_valid_out), .inst_o           (EX_inst_out),
     .pc_o             (EX_pc_out), .pc_p4_o          (EX_pc_p4_out), .reg_fwd_data1_o  (EX_fwd_data1), .reg_fwd_data2_o  (EX_fwd_data2),
+    .cur_fwd_data1_o  (EX_cur_data1), .cur_fwd_data2_o  (EX_cur_data2),
     .imm_o            (EX_imm_out), .rd_o             (EX_rd_out), .rs1_o            (EX_rs1_out),
     .rs2_o            (EX_rs2_out), .rs3_o            (EX_rs3_out), .reg_wr_en_o      (EX_reg_wr_en_out),
     .reg_w_sel_o      (EX_reg_w_sel_out), .mem_rd_en_o      (EX_mem_rd_en_out), .mem_wr_en_o      (EX_mem_wr_en_out),
@@ -593,8 +626,8 @@ assign funct7_o  = npu_funct7_r;
 assign NPU_start = npu_start_r;
 
 MUL_DIV_top m_MUL_DIV_top(
-    .clk           (clk), .rst_n         (rst_n), .data1         (EX_fwd_data1),
-    .data2         (EX_fwd_data2), .MUL_DIV_start (MUL_DIV_start), .MUL_DIV_ctrl  (EX_MUL_DIV_ctrl_out),
+    .clk           (clk), .rst_n         (rst_n), .data1         (EX_cur_data1),
+    .data2         (EX_cur_data2), .MUL_DIV_start (MUL_DIV_start), .MUL_DIV_ctrl  (EX_MUL_DIV_ctrl_out),
     .MUL_DIV_out   (MUL_DIV_out), .MUL_done_o    (MUL_done), .DIV_done_o    (DIV_done)
 );
 
@@ -699,6 +732,34 @@ wire [31:0] wb_pc_p4      = MEM_pc_p4;
 wire [4:0]  wb_rd         = MEM_rd;
 wire        wb_reg_wr_en  = mem_writeback_valid ? MEM_mem_rd_en : MEM_reg_wr_en;
 wire [31:0] wb_result     = mem_writeback_valid ? mem_writeback_value : MEM_result;
+
+// ---- registered forwarding selects (Exec.v fwd_sel*_q_i) ----
+// ForwardUnit's compares, made one cycle early from the values the stage
+// registers take at this edge: MEM <- EX_MEM_Reg's input under MEM_en /
+// MEM_clear (the drain takes the pending buffer), WB <- the Writeback input
+// (WB_Reg always takes it; Writeback masks reg_wr_en with pc_valid &
+// is_impl), and EX's next instruction is the one in ID (decode_rs*). The
+// selects are used only in an instruction's first EX cycle, which follows
+// an edge at which EX took it from ID, so decode_rs* is the right operand.
+wire [4:0]  fwdn_mem_rd = MEM_en ? (MEM_clear ? 5'd0 : (buffer_valid ? pending_rd : EX_rd_out)) : MEM_rd;
+wire        fwdn_mem_we = MEM_en ? (MEM_clear ? 1'b0 : (buffer_valid ? pending_reg_wr_en : EX_live_reg_wr_en))
+                                 : MEM_reg_wr_en;
+wire        fwdn_wb_we  = wb_reg_wr_en & wb_pc_valid & wb_is_impl;
+reg         fwd_m1_q, fwd_m2_q, fwd_w1_q, fwd_w2_q;
+always @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+        fwd_m1_q <= 1'b0; fwd_m2_q <= 1'b0;
+        fwd_w1_q <= 1'b0; fwd_w2_q <= 1'b0;
+    end else begin
+        fwd_m1_q <= fwdn_mem_we & (fwdn_mem_rd != 5'd0) & (fwdn_mem_rd == decode_rs1);
+        fwd_m2_q <= fwdn_mem_we & (fwdn_mem_rd != 5'd0) & (fwdn_mem_rd == decode_rs2);
+        fwd_w1_q <= fwdn_wb_we  & (wb_rd != 5'd0)       & (wb_rd == decode_rs1);
+        fwd_w2_q <= fwdn_wb_we  & (wb_rd != 5'd0)       & (wb_rd == decode_rs2);
+    end
+end
+// 0 = WB, 1 = register file, 2 = MEM; MEM wins over WB (ForwardUnit.v)
+assign fwd_sel1_q = fwd_m1_q ? 2'd2 : (fwd_w1_q ? 2'd0 : 2'd1);
+assign fwd_sel2_q = fwd_m2_q ? 2'd2 : (fwd_w2_q ? 2'd0 : 2'd1);
 
 // ---- Lab 5 hardware coherence: NPU line requests to the D-cache ----
 // The port takes the D-cache only while MEM is idle (see dcache_coh_port.v);

@@ -14,7 +14,10 @@
 
 module PipelineCtrl(
     // ---- raw conditions ----
+    
     input  wire redirect_flush,   // branch / jump / fence.i redirect, resolved in EX
+    input  wire redirect_q_i,     // redirect_flush one cycle later: the frontend's redirect
+
     input  wire inst_rdy_i,       // the frontend FIFO has an instruction to pop
     input  wire EX_done,          // EX has finished its own work (or holds a bubble)
     input  wire EX_has_result,    // ...and it is a real instruction, not a bubble
@@ -182,8 +185,12 @@ assign ras_clear_o    = redirect_flush | ras_clear_nf_o;
 // sitting in ID while otherwise stalled would never actually be squashed --
 // it would just sit frozen and be admitted once the unrelated stall cleared.
 assign pc_en    = ~admit_stall;
-assign ID_en    = (~admit_stall) | redirect_flush;
-assign ID_clear = redirect_flush | ras_redirect_valid_i;
+
+// redirect_q_i: the frontend is redirected a cycle after EX's flush, so the
+// entry it hands over in that cycle is from the wrong path too
+assign ID_en    = (~admit_stall) | redirect_flush | redirect_q_i;
+assign ID_clear = redirect_flush | redirect_q_i | ras_redirect_valid_i;
+
 
 // EX_MEM_Reg is the EX/MEM boundary register for three cases now, not two:
 //  - hold:   mem_busy_reg_i high -- frozen, same as before (the in-flight mem
@@ -236,7 +243,12 @@ assign WB_clear = 1'b0;
 wire admit_x    = EX_own_stall | (mem_busy_i & (buffer_valid_i | ID_load_use_hazard_i));
 wire admit_y    = mem_busy_i & ID_is_mem_op_i;
 wire req_early  = inst_rdy_i & ~admit_x;
-assign req_inst_o = req_early & ~redirect_flush &
+
+// No ~redirect_flush term: an entry popped on a flush cycle is squashed by
+// ID_clear, and the frontend's buffer is flushed by the (registered)
+// redirect the next cycle, so EX's branch compare stays off this fanout.
+assign req_inst_o = req_early &
                     (~admit_y | (mem_fast_dispatch_i & dcache_hit_i));
+
 
 endmodule

@@ -491,6 +491,57 @@ module NPU (
     // drain behind: C half of 1024 words, Q half of 1024 channels
     wire        sh_half = (c_rs1[9:0] * sh_nb <= (23'd1 << (C_AW - 1))) && (sh_nb <= 13'd64);
 
+    // SET_SHAPE check in two stages (shp1_r, shp2_r): the range check is
+    // latched with the command (rng_ok_r), the multiplies start from the
+    // latched m_r / kb_r / nb_r a cycle later. Whenever the range check
+    // passes (M <= 1023, K, N <= 2048) these hold rs1[9:0], ceil(K/16),
+    // ceil(N/16) exactly, so shape_ok_r / half_ok_r equal sh_ok /
+    // sh_ok && sh_half. shape_ok_r is written at the end of the cycle after
+    // the command; the next command is accepted two cycles after it at the
+    // earliest, so every job sees the new value. A direct (not queued)
+    // SET_SHAPE is answered from shape_ok_r on shp2_d_r (two cycles later).
+    reg        rng_ok_r, shp1_r, shp2_r, shp1_d_r, shp2_d_r;
+    wire       sh_rng = (c_rs1 >= 32'd1) && (c_rs1 <= 32'd1023) &&
+                        (sh_k >= 16'd1) && (sh_k <= 16'd2048) &&
+                        (sh_n >= 16'd1) && (sh_n <= 16'd2048);
+    wire [17:0] shr_mk = m_r * kb_r;
+    wire [15:0] shr_nk = nb_r * kb_r;
+    wire [17:0] shr_mn = m_r * nb_r;
+    wire        shr_ok = rng_ok_r && (shr_mk <= 18'd8192) && (shr_nk <= 16'd128) &&
+                         (shr_mn <= (18'd1 << C_AW));
+    wire        shr_half = (shr_mn <= (18'd1 << (C_AW - 1))) && (nb_r <= 8'd64);
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            rng_ok_r   <= 1'b0;
+            shp1_r     <= 1'b0;
+            shp2_r     <= 1'b0;
+            shp1_d_r   <= 1'b0;
+            shp2_d_r   <= 1'b0;
+            shape_ok_r <= 1'b0;
+            half_ok_r  <= 1'b0;
+        end else begin
+            shp1_r   <= cmd_shape;
+            shp2_r   <= shp1_r;
+            shp1_d_r <= cmd_shape && !c_q_r;        // direct: answered on shp2_d_r
+            shp2_d_r <= shp1_d_r;
+            if (cmd_shape) rng_ok_r <= sh_rng;
+            if (shp1_r) begin
+                shape_ok_r <= shr_ok;
+                half_ok_r  <= shr_ok && shr_half;
+            end
+        end
+    end
+`ifndef SYNTHESIS
+    // simulation check: the two-stage result equals the one-cycle check
+    reg sh_ok_chk, sh_half_chk;
+    always @(posedge clk) begin
+        if (cmd_shape) begin sh_ok_chk <= sh_ok; sh_half_chk <= sh_ok && sh_half; end
+        if (shp2_r && (shape_ok_r !== sh_ok_chk || half_ok_r !== sh_half_chk))
+            $display("SHAPE MISMATCH t=%0t ok %b/%b half %b/%b", $time,
+                     shape_ok_r, sh_ok_chk, half_ok_r, sh_half_chk);
+    end
+`endif
+
     // SET_EWSHAPE check
     wire        ew_sh_ok = (c_rs1 >= 32'd1) && (c_rs1 <= 32'd1023) &&
                            (c_rs2[15:0] >= 16'd1) && (c_rs2[15:0] <= 16'd2048) &&
@@ -504,8 +555,6 @@ module NPU (
             n_r         <= 12'd0;
             kb_r        <= 8'd0;
             nb_r        <= 8'd0;
-            shape_ok_r  <= 1'b0;
-            half_ok_r   <= 1'b0;
             out_zp_r    <= 8'sd0;
             act_min_r   <= -8'sd128;
             act_max_r   <= 8'sd127;
@@ -540,8 +589,6 @@ module NPU (
                     n_r        <= sh_n[11:0];
                     kb_r       <= sh_kb[7:0];
                     nb_r       <= sh_nb[7:0];
-                    shape_ok_r <= sh_ok;
-                    half_ok_r  <= sh_ok && sh_half;
                 end
                 C_SET_QUANT: begin
                     out_zp_r  <= c_rs1[7:0];
@@ -1417,14 +1464,14 @@ module NPU (
                                                 (!core_drain_r || ow_seen_r || run_toa_r)));
 
     // completion events (also used by the job block below)
-    wire finish_quick = cmd_accept && !cmd_job;
+    wire finish_quick = cmd_accept && !cmd_job && !(cmd_shape && !c_q_r);
     wire finish_bad   = (state_cs == S_PREP) && !prep_hold && prep_bad;
     wire finish_cache = (state_cs == S_COH) && is_cache && (!coh_need || coh_done);
     wire finish_job   = (state_cs == S_WAIT) && wait_ok;
     wire finish_async = (state_cs == S_EXEC) && async_job_r;
     wire finish_sync  = (state_cs == S_PREP) && !prep_hold && !prep_bad && is_sync;
     assign command_done = finish_quick || finish_bad || finish_cache || finish_job || finish_async ||
-                        finish_sync;
+                        finish_sync || shp2_d_r;
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) state_cs <= S_IDLE;
@@ -1751,7 +1798,9 @@ module NPU (
 
     reg [31:0] result;
     always @(*) begin
-        if (finish_bad)
+        if (shp2_d_r)
+            result = shape_ok_r ? 32'd0 : NPU_ERR;
+        else if (finish_bad)
             result = NPU_ERR;
         else if (finish_job)
             result = job_bus ? NPU_BUS : 32'd0;
@@ -1759,8 +1808,6 @@ module NPU (
             result = (async_err_r || bg_err_r || ewbg_err_r) ? NPU_BUS : 32'd0;
         else if (cmd_comp)
             result = c_rs1 + c_rs2 + c_f7w;
-        else if (cmd_shape)
-            result = sh_ok ? 32'd0 : NPU_ERR;
         else if (cmd_ewshape)
             result = ew_sh_ok ? 32'd0 : NPU_ERR;
         else if (cmd_quant)
@@ -1780,7 +1827,14 @@ module NPU (
     // kept here (off the shape check's long path): it clears shape_ok_r /
     // ew_ok_r, so the next job is refused and that error is kept.
     wire c_drain = (c_f3_r == 3'd1) && (c_f7_r == C_SYNC || c_f7_r == C_QDRAIN);
-    wire cpu_done = q_push || (command_done && !c_q_r);
+    // A direct command's completion (and its NPU_out value) goes through one
+    // more register: command_done comes from the scoreboard hold / job state
+    // chain and fanned out to NPU_out's 32 enables. The CPU waits for
+    // NPU_done, so it pushes nothing in that cycle (q_push; checked in
+    // simulation: DIRECT DONE MEETS PUSH). Queued commands: as before.
+    reg         dd_r;
+    reg  [31:0] dv_r;
+    wire cpu_done = q_push || dd_r;
     wire [31:0] q_err_word = q_err_r[0] ? NPU_ERR : NPU_BUS;
 
     always @(posedge clk or negedge rst_n) begin
@@ -1797,6 +1851,19 @@ module NPU (
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n)
+            dd_r <= 1'b0;
+        else
+            dd_r <= command_done && !c_q_r;
+    end
+    always @(posedge clk)
+        dv_r <= (c_drain && q_err_r != 2'd0) ? q_err_word : result;
+`ifndef SYNTHESIS
+    always @(posedge clk)
+        if (rst_n && dd_r && q_push) $display("DIRECT DONE MEETS PUSH at %0t", $time);
+`endif
+
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n)
             NPU_done <= 1'b0;
         else
             NPU_done <= cpu_done;
@@ -1807,7 +1874,7 @@ module NPU (
             NPU_out <= 32'd0;
         else if (q_push)
             NPU_out <= 32'd0;
-        else if (command_done && !c_q_r)
-            NPU_out <= (c_drain && q_err_r != 2'd0) ? q_err_word : result;
+        else if (dd_r)
+            NPU_out <= dv_r;
     end
 endmodule

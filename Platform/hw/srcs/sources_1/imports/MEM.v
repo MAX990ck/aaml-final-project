@@ -264,9 +264,20 @@ end
 // in Backend_top.v) -- silently dropping them. Confirmed by simulation: the
 // held version does exactly this and loses a third back-to-back load's
 // result; the single-cycle pulse throttles to one admission per handoff.
-assign mem_confirmed_hit_o = dispatch_is_fast & dcache_hit_i;
+
+// The D-cache decides the hit in its LOOKUP state, the cycle after the
+// request (dcache_pro.v), so the pulse is the dispatch's next cycle: the
+// second mem op is admitted a cycle later than with the hit in the dispatch
+// cycle.
+reg dispatch_q;
+always @(posedge clk_i or negedge rst_i) begin
+    if (~rst_i) dispatch_q <= 1'b0;
+    else        dispatch_q <= dispatch_is_fast;
+end
+assign mem_confirmed_hit_o = dispatch_q & dcache_hit_i;
 // its two halves, for PipelineCtrl's req_inst_o (the hit enters its last LUT)
-assign mem_fast_dispatch_o = dispatch_is_fast;
+assign mem_fast_dispatch_o = dispatch_q;
+
 
 // ---- request-side mux: fast path drives dcache_pro.v, holding the address
 // for the whole in-flight window (needed for a HIT specifically: dcache_pro's

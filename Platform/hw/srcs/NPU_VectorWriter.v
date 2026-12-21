@@ -122,6 +122,15 @@ module NPU_VectorWriter (
     wire [30:0] plan_a     = (beats_left_r < {20'd0, page_left}) ? beats_left_r
                                                                  : {20'd0, page_left};
     wire [7:0]  plan_beats = (plan_a < {21'd0, MAX_BEATS}) ? plan_a[7:0] : MAX_BEATS[7:0];
+    // The plan from registers: it was computed and used (command, address
+    // and beat count updates) in the same cycle, two carry chains deep.
+    // word_addr_r / beats_left_r change only on cmd_fire / burst_fire, so the
+    // plan registered in a cycle without either is the current one
+    // (plan_v_r). A burst spends a cycle or more in W_DATA, so only a
+    // command's first burst waits a cycle for it. Simulation compares it
+    // with plan_beats (VW PLAN MISMATCH).
+    reg  [7:0]  plan_r;
+    reg         plan_v_r;
 
     wire cmd_fire   = cmd_valid && cmd_ready;
     wire burst_fire = wr_cmd_valid && wr_cmd_ready;
@@ -147,7 +156,7 @@ module NPU_VectorWriter (
         case (state_cs)
             W_IDLE: if (cmd_fire)                state_ns = W_CMD;
             W_CMD:  if (check_fail)              state_ns = W_IDLE;
-                    else if (wr_cmd_ready)       state_ns = W_DATA;
+                    else if (burst_fire)         state_ns = W_DATA;
             W_DATA: if (data_end)                state_ns = (beats_left_r == 31'd0) ? W_IDLE : W_CMD;
             default:                             state_ns = W_IDLE;
         endcase
@@ -174,9 +183,9 @@ module NPU_VectorWriter (
     end
 
     assign cmd_ready         = (state_cs == W_IDLE);
-    assign wr_cmd_valid      = (state_cs == W_CMD) && !check_fail;
+    assign wr_cmd_valid      = (state_cs == W_CMD) && !check_fail && plan_v_r;
     assign wr_cmd_byte_addr  = {word_addr_r, 2'b00};
-    assign wr_cmd_beat_count = plan_beats;
+    assign wr_cmd_beat_count = plan_r;
     assign wr_data_valid     = (state_cs == W_DATA) && (!needs_src || src_valid);
     assign wr_data           = beat_data;
     assign wr_strb           = beat_strb;
@@ -203,8 +212,8 @@ module NPU_VectorWriter (
             first_r      <= 1'b1;
         end else begin
             if (burst_fire) begin
-                word_addr_r  <= word_addr_r + {22'd0, plan_beats};
-                beats_left_r <= beats_left_r - {23'd0, plan_beats};
+                word_addr_r  <= word_addr_r + {22'd0, plan_r};
+                beats_left_r <= beats_left_r - {23'd0, plan_r};
                 first_r      <= 1'b0;
             end
         end
@@ -212,10 +221,25 @@ module NPU_VectorWriter (
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
+            plan_r   <= 8'd0;
+            plan_v_r <= 1'b0;
+        end else begin
+            plan_r   <= plan_beats;
+            plan_v_r <= !cmd_fire && !burst_fire;
+        end
+    end
+`ifndef SYNTHESIS
+    always @(posedge clk)
+        if (rst_n && state_cs == W_CMD && plan_v_r && plan_r != plan_beats)
+            $display("VW PLAN MISMATCH at %0t: %0d, now %0d", $time, plan_r, plan_beats);
+`endif
+
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
             burst_beats_r <= 8'd0;
             burst_beat_r  <= 8'd0;
         end else if (burst_fire) begin
-            burst_beats_r <= plan_beats;
+            burst_beats_r <= plan_r;
             burst_beat_r  <= 8'd0;
         end else if (data_fire) begin
             burst_beat_r  <= burst_beat_r + 8'd1;

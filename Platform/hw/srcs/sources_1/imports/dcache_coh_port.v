@@ -141,7 +141,15 @@ module dcache_coh_port (
     end
   end
 
-  assign sel           = (state_cs != P_IDLE);
+  // sel (= state_cs != P_IDLE) as its own register: it selects the D-cache
+  // address in MEM.v, so the coherence address reaches the cache's arrays
+  // through one LUT less than a decode of state_cs
+  reg sel_q;
+  always @(posedge clk or negedge rst_n) begin
+    if (!rst_n) sel_q <= 1'b0;
+    else        sel_q <= (state_ns != P_IDLE);
+  end
+  assign sel           = sel_q;
   assign dc_walk       = (state_cs == P_WALK);
   assign dc_walk_flush = flush_r;
   assign dc_walk_lo    = addr_r[31:5];

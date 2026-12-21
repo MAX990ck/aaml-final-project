@@ -8,6 +8,7 @@ module icache_plus(
 	input flush_i, 
 	output flush_status_o,
     output icache_rdy_o, 
+    output icache_rdy_nf_o,   // icache_rdy_o without its flush_i term 
 	output reg [31:0] cpu_inst_o,
     output reg i_exception, 
 	output hit_o, 
@@ -45,6 +46,9 @@ module icache_plus(
     reg [1:0] cs;
     
     assign icache_rdy_o = (cs == IDLE) && (!fetch_vld || hit || invalidate_i || flush_i);
+    // the same without flush_i (= the redirect): for the fetch PC, which
+    // takes the redirect target whenever flush_i is 1
+    assign icache_rdy_nf_o = (cs == IDLE) && (!fetch_vld || hit || invalidate_i);
     
     assign cache_tag = (cs == IDLE) ? tag_i : mem_addr[31:13]; 
     assign cache_idx = (cs == IDLE) ? idx_i : mem_addr[12:5];

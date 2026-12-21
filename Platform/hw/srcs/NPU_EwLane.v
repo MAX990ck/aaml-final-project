@@ -63,14 +63,35 @@ module NPU_EwLane #(
 );
   genvar lv;
 
+  // ---- table writes: one more register, in this lane ----
+  // The write data came straight from one register in NPU.v to the tables of
+  // all 8 lanes (~10 RAMs each): a 10.5 ns route with no logic. Each lane now
+  // takes its own copy one cycle later. A job reads a table at least 3 cycles
+  // after the table's last write (NPU_EwCore checks this in simulation:
+  // TABLE GAP), so the extra cycle never meets a read.
+  // dont_touch: Vivado otherwise merges the 8 lanes' equal copies back
+  // into one register (100 MHz: one lane's wdata_q drove another lane's RAMs).
+  (* dont_touch = "true" *) reg         h0_we_q, h1_we_q, th_we_q, wset_q;
+  (* dont_touch = "true" *) reg  [7:0]  th_p_q, waddr_q;
+  (* dont_touch = "true" *) reg  [31:0] wdata_q;
+  always @(posedge clk) begin
+    h0_we_q <= h0_we;
+    h1_we_q <= h1_we;
+    th_we_q <= th_we;
+    wset_q  <= lut_wset;
+    th_p_q  <= th_p;
+    waddr_q <= lut_waddr;
+    wdata_q <= lut_wdata;
+  end
+
   // ---- tables of this lane (copies: 8 reads per cycle in all) ----
   // two sets (ping-pong: the next job's table loads while this job reads
   // the other set); 256 x 32 per set, both in one RAMB18
   reg  [31:0] h0 [0:511];
   reg  [31:0] h1 [0:511];
   always @(posedge clk) begin
-    if (h0_we) h0[{lut_wset, lut_waddr}] <= lut_wdata;
-    if (h1_we) h1[{lut_wset, lut_waddr}] <= lut_wdata;
+    if (h0_we_q) h0[{wset_q, waddr_q}] <= wdata_q;
+    if (h1_we_q) h1[{wset_q, waddr_q}] <= wdata_q;
   end
 
   // ---- stage 1: table reads ----
@@ -93,15 +114,20 @@ module NPU_EwLane #(
     if (LN < 4) begin : g_sm
       assign sm_acc = lok_r ? hy_r : 32'd0;
       wire [31:0] hxu = hx_r;                  // exp0 >= 0
-      (* use_dsp = "yes" *) reg [63:0] spm_r;  // stage 2: scale e
-      reg  [63:0] spr_r;                       // stage 3
+      // stage 2 only registers the operands (the DSP's A / B registers) and
+      // stage 3 multiplies: the table RAM's output no longer runs through the
+      // DSP cascade in one cycle. Same latency as before (stage 2 was the
+      // product, stage 3 a copy of it).
+      reg  [31:0] sma_r, smb_r;                // stage 2: operands
+      (* use_dsp = "yes" *) reg [63:0] spr_r;  // stage 3: scale e
       reg  [31:0] shm_r;                       // stage 4: SRDHM
       reg  [31:0] sdv_r;                       // stage 5: RoundingDivideByPOT
       wire [63:0] shm_w = (spr_r + 64'd1073741824) >> 31;
       wire [31:0] smask = (32'd1 << sm_sh) - 32'd1;
       always @(posedge clk) begin
-        spm_r <= hxu * sm_sc_r;
-        spr_r <= spm_r;
+        sma_r <= hxu;
+        smb_r <= sm_sc_r;
+        spr_r <= sma_r * smb_r;
         shm_r <= shm_w[31:0];
         sdv_r <= (shm_r >> sm_sh) + (((shm_r & smask) > (smask >> 1)) ? 32'd1 : 32'd0);
       end
@@ -143,26 +169,26 @@ module NPU_EwLane #(
   generate
     for (lv = 0; lv < 8; lv = lv + 1) begin : g_lv
       // p = (2n + 1) * 2^(7 - lv): low 7 - lv bits zero, bit 7 - lv set
-      wire        lv_we = th_we &&
-                          ((th_p & ((8'd1 << (8 - lv)) - 8'd1)) == (8'd1 << (7 - lv)));
+      wire        lv_we = th_we_q &&
+                          ((th_p_q & ((8'd1 << (8 - lv)) - 8'd1)) == (8'd1 << (7 - lv)));
       wire [31:0] node;
       if (lv == 0) begin : g_root
         reg [31:0] tl [0:1];                   // t[127] of each set
-        always @(posedge clk) if (lv_we) tl[lut_wset] <= lut_wdata;
+        always @(posedge clk) if (lv_we) tl[wset_q] <= wdata_q;
         assign node = tl[tset];
       end
       else if (lv < 6) begin : g_nodes
         reg [31:0] tl [0:(2<<lv)-1];           // level lv nodes of each set
-        wire [7:0]  wn = th_p >> (8 - lv);
-        always @(posedge clk) if (lv_we) tl[{lut_wset, wn[lv-1:0]}] <= lut_wdata;
+        wire [7:0]  wn = th_p_q >> (8 - lv);
+        always @(posedge clk) if (lv_we) tl[{wset_q, wn[lv-1:0]}] <= wdata_q;
         assign node = tl[{tset, sn[lv][lv-1:0]}];
       end
       else begin : g_bram
         (* ram_style = "block" *) reg [31:0] tl [0:(2<<lv)-1];
         reg  [31:0] tq_r;                      // node of the next stage's element
-        wire [7:0]  wn = th_p >> (8 - lv);
+        wire [7:0]  wn = th_p_q >> (8 - lv);
         always @(posedge clk) begin
-          if (lv_we) tl[{lut_wset, wn[lv-1:0]}] <= lut_wdata;
+          if (lv_we) tl[{wset_q, wn[lv-1:0]}] <= wdata_q;
           tq_r <= tl[{tset, snx[lv-1][lv-1:0]}];
         end
         assign node = tq_r;

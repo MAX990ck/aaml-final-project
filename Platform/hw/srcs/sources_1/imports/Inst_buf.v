@@ -26,7 +26,9 @@ module Inst_buf(
     wire pred_is_empty;
     wire [4:0] pc_count;
 
-    assign almost_full_o = (pc_count >= FIFO_DEPTH - 2); 
+    // DEPTH-3: one fetch in flight still fits, so a push never meets a full
+    // queue (IB_queue accepts only when not full).
+    assign almost_full_o = (pc_count >= FIFO_DEPTH - 3); 
 
     assign inst_rdy_o = ~pc_is_empty && ~inst_is_empty && ~pred_is_empty;
     assign push_ready_o = ~pc_is_full && ~inst_is_full && ~pred_is_full;

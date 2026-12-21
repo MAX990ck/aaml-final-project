@@ -10,6 +10,12 @@
 //
 // The resolve stage should assert update_en_i for a branch or jump whose
 // target is known. JALR must remain excluded because its target is dynamic.
+//
+// The update is registered and written one cycle after the resolve: the
+// target is EX's ALU output, and the path forwarding -> ALU -> BTB arrays was
+// one of the CPU's longest. A lookup in that cycle sees the entry as it was
+// (only a prediction; EX still checks every branch). Updates stay in order,
+// so the counter update reads the state after the previous write.
 module BTB #(
     // ENTRY_NUM must be a power of two and at least two.
     parameter integer ENTRY_NUM = 32
@@ -52,10 +58,26 @@ wire [INDEX_WIDTH-1:0] lookup_index =
 wire [TAG_WIDTH-1:0] lookup_tag =
     lookup_pc_i[31:INDEX_WIDTH+2];
 
+logic        upd_v_q;
+logic [31:0] upd_pc_q;
+logic [31:0] upd_target_q;
+logic        upd_is_jump_q;
+logic        upd_taken_q;
+always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) upd_v_q <= 1'b0;
+    else        upd_v_q <= update_en_i && (update_pc_i[1:0] == 2'b00);
+end
+always_ff @(posedge clk) begin
+    upd_pc_q      <= update_pc_i;
+    upd_target_q  <= update_target_i;
+    upd_is_jump_q <= update_is_jump_i;
+    upd_taken_q   <= update_taken_i;
+end
+
 wire [INDEX_WIDTH-1:0] update_index =
-    update_pc_i[INDEX_WIDTH+1:2];
+    upd_pc_q[INDEX_WIDTH+1:2];
 wire [TAG_WIDTH-1:0] update_tag =
-    update_pc_i[31:INDEX_WIDTH+2];
+    upd_pc_q[31:INDEX_WIDTH+2];
 wire update_entry_matches = valid_array[update_index] &&
                             (tag_array[update_index] == update_tag) &&
                             !is_jump_array[update_index];
@@ -76,24 +98,24 @@ always_comb begin
     // had just observed its first resolved outcome. Existing matching
     // conditional entries retain and update their local history.
     if (!update_entry_matches) begin
-        update_counter_d = update_taken_i ? WEAKLY_TAKEN
+        update_counter_d = upd_taken_q ? WEAKLY_TAKEN
                                           : STRONGLY_NOT_TAKEN;
     end else begin
         case (counter_array[update_index])
             STRONGLY_NOT_TAKEN:
-                update_counter_d = update_taken_i ? WEAKLY_NOT_TAKEN
+                update_counter_d = upd_taken_q ? WEAKLY_NOT_TAKEN
                                                   : STRONGLY_NOT_TAKEN;
             WEAKLY_NOT_TAKEN:
-                update_counter_d = update_taken_i ? WEAKLY_TAKEN
+                update_counter_d = upd_taken_q ? WEAKLY_TAKEN
                                                   : STRONGLY_NOT_TAKEN;
             WEAKLY_TAKEN:
-                update_counter_d = update_taken_i ? STRONGLY_TAKEN
+                update_counter_d = upd_taken_q ? STRONGLY_TAKEN
                                                   : WEAKLY_NOT_TAKEN;
             STRONGLY_TAKEN:
-                update_counter_d = update_taken_i ? STRONGLY_TAKEN
+                update_counter_d = upd_taken_q ? STRONGLY_TAKEN
                                                   : WEAKLY_TAKEN;
             default:
-                update_counter_d = update_taken_i ? WEAKLY_TAKEN
+                update_counter_d = upd_taken_q ? WEAKLY_TAKEN
                                                   : STRONGLY_NOT_TAKEN;
         endcase
     end
@@ -104,14 +126,14 @@ always_ff @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
         for (entry = 0; entry < ENTRY_NUM; entry = entry + 1)
             valid_array[entry] <= 1'b0;
-    end else if (update_en_i && (update_pc_i[1:0] == 2'b00)) begin
+    end else if (upd_v_q) begin
         valid_array[update_index]  <= 1'b1;
-        is_jump_array[update_index] <= update_is_jump_i;
+        is_jump_array[update_index] <= upd_is_jump_q;
         tag_array[update_index]    <= update_tag;
-        target_array[update_index] <= update_target_i;
+        target_array[update_index] <= upd_target_q;
         // The value is irrelevant for direct jumps, but initializing it keeps
         // the entry deterministic if its instruction type later changes.
-        counter_array[update_index] <= update_is_jump_i
+        counter_array[update_index] <= upd_is_jump_q
             ? WEAKLY_NOT_TAKEN : update_counter_d;
     end
 end

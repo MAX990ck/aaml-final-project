@@ -306,3 +306,38 @@ RTL 重放：FFN Up → Down 的 cycles 和 16 筆完全相同（1,092,040 / 1,2
 post-route WNS +0.157 ns（0 個違例，WHS +0.011 ns）；CPU 那條路徑變成 +0.295 ns。上板 5 筆公開測資全部 PASS，總時間 1038 ms（67,502,694 cycles）。
 
 上一節的背景 RUN 和略過 clean A 已上板（搭配 16 筆、2 bit 錯誤碼的 bitstream）：5 筆 1038 ms（67.50 M cycles），5/5 PASS，但該 bitstream 的 WNS 是 −0.064 ns，不能使用。
+
+### 優化：CPU 時脈 65 MHz → 80 MHz（時序修正）
+
+**問題**
+CPU 與 NPU 共用同一個時脈（`platform_config.h` 的 `PLATFORM_CLOCK_HZ`）。FC 在 16×16 陣列上已是運算瓶頸（每筆約 9.3M cycles 中大部分在算），所以 cycle 數很難再大幅下降，總時間主要由時脈決定。原本 65 MHz 的 WNS 只有 +0.219 ns，最長路徑都在 CPU：D-cache 的 tag 查表 → hit → stall／寫入致能、EX 的 forwarding → 分支判斷 → redirect、以及 NPU 的幾條控制路徑。
+
+**修改內容**（只改 RTL，未動 `build_SoC.tcl`、`.xdc`、AXI 介面、記憶體映射或 mcycle 計數）
+- `Register.v`：寫入改為正緣，加讀寫 bypass；`RAS.v`：stack 更新不再等 flush 判斷。
+- `Exec.v`、`Backend_top.v`：forwarding 的選擇訊號提前一拍、由暫存器輸出（依下一拍 MEM／WB／EX 的內容算好）。模擬時另外保留原本的 `ForwardUnit` 逐拍比對，沒有出現不一致。
+- `Fetch_ctrl.v`、`I_bus.v`、`icache_plus.v`、`Frontend_top.v`：PC 前進改用不含 flush 的 ready 訊號；`Inst_buf.v`、`lB_queue.v`：almost-full 門檻與 RAM 寫入移出 flush 的優先順序。
+- `dcache_pro.v`、`dcache_coh_port.v`：狀態機 one-hot、walk／coherence 的選擇訊號改為獨立暫存器；tag RAM（`tag_block18b.v`）拆成兩個 256 筆，兩半各自比對後再依 index[8] 選；load 資料的 way 選擇複製四份。
+- `DistributedRAM.v`、`SDPBRAMD.v`（新參數 `WR_DELAY`）：D-cache 的 valid／dirty 位元與資料 RAM 的寫入延後一拍，同一拍讀到該位址時直接 bypass 成待寫資料，讀到的值與原本完全相同。
+- 85 MHz（CPU 管線化）：`dcache_pro.v` 加 `LOOKUP` 狀態，hit／miss 改由前一拍存下的 tag 比對結果決定（load 仍在請求後一拍回應）；`MEM.v` 的 confirmed hit 晚一拍；`Backend_top.v`、`PipelineCtrl.v` 的 EX redirect 經暫存器送到前端（mispredict 多 1 cycle）；`Exec.v` 的一拍運算單元改用當拍的 forwarding 值。
+- 90 MHz：`data_block32B.v` 讀出 word 的選擇改用讀取那一拍存下的 offset；`dcache_pro.v` 的 range walk 範圍比較改成只比 tag（index 部分由暫存器提前算好，模擬時逐拍核對）。
+- 95 MHz：`ALU_top.v` 改成單一加減法 carry chain（原本 SUB／SLT 先另用一條 carry chain 算 −b；與舊 ALU 對 320 萬組輸入逐一比對相同）；`BTB.sv` 的更新晚一拍寫入；`Backend_top.v` 的 `ID_clear` 改用不含 flush 的 RAS 預測（結果相同）。NPU：EW 每個 lane 的表格寫入再存一拍、EW 的 FIFO 數量／空間檢查／遮罩 byte／last 旗標改為暫存器、A buffer 的位址加一移到選擇之前、vector writer 的 burst 長度由暫存器提供、直接執行命令的完成晚一拍。每一項都有模擬時的逐拍比對。
+- 100 MHz：`Exec.v`、`Backend_top.v` 的 MUL／DIV 運算元改用不經 hold mux 的 forwarding 值（只在第一個 EX cycle 取值，兩者相同）；EW softmax 的乘法改成 stage 2 存運算元、stage 3 相乘（latency 不變）；EW 下一個 X 位址改成三個候選值先算好再選。
+- `NPU.v`：LUT 寫入資料暫存器加 `max_fanout`；佇列中的 SET_SHAPE 檢查分兩拍做（範圍檢查先存起來，乘法改用存好的 m_r／kb_r／nb_r；排入佇列的 SET_SHAPE 不多花 cycle，直接執行的 SET_SHAPE 晚兩拍回應）。`NPU_EwCore.v`：reduction 的最大值改由暫存過的部分最大值算出。
+
+**正確性**
+用 `Platform/hw/sim/soc_sim`（完整 CPU＋NPU RTL，iverilog）跑 FC／BMM、EW、資料搬移的測試，全部 PASS。上板 5 筆公開測資全部 PASS（Total FAIL: 0）。
+
+**效果**
+| 時脈 | Cycles（5 筆） | 時間 |
+|---|---|---|
+| 65 MHz（修改前） | 70,024,950 | 1077 ms |
+| 80 MHz | 70,804,224 | 885 ms |
+| 80 MHz，合併常數列 LN 與 LN 輸出留在 A buffer 之後 | 68,901,937 | 861 ms |
+| 80 MHz，再合併命令佇列與背景 RUN（ffn-ksplit）之後 | 67,986,884 | 849 ms |
+| 85 MHz，CPU 管線化（D-cache LOOKUP、redirect 暫存） | 68,317,323 | 803 ms |
+| 90 MHz，D-cache 讀資料與 range walk 的路徑 | 68,518,670 | 761 ms |
+| 90 MHz，合併 K20／2048 words C，SET_SHAPE 兩拍、tile reader 暫存、range walk pipeline | 60,443,567 | 671 ms |
+| 95 MHz，ALU 單一 carry chain、BTB／EW／vector writer／命令完成的暫存 | 60,554,718 | 637 ms |
+| 100 MHz，乘法器運算元、softmax 乘法 pipeline、EW 下一個 X 位址 | 60,995,045 | 609 ms |
+
+時脈提高後 DDR（MIG 81.25 MHz）相對變慢，cycle 數多約 1.1%，總時間減少約 18%。合併 ffn-ksplit 並修正 row terms 的 padding 後，80 MHz 的 post-route WNS：Vivado 2024.1 為 +0.422 ns，Vivado 2024.2 為 +0.281 ns（TNS 都是 0）；上板 5/5 PASS，67,989,427 cycles，849 ms。同一版本重新建置的結果完全一樣。CPU 管線化後改為 85 MHz：post-route WNS Vivado 2024.1 +0.071 ns、2024.2 +0.113 ns（TNS 都是 0）；上板 5/5 PASS，68,317,323 cycles，803 ms。再縮短 D-cache 的兩條路徑後改為 90 MHz：post-route WNS Vivado 2024.1 +0.045 ns、2024.2 +0.069 ns（TNS 都是 0）；兩個版本的 bitstream 上板都 5/5 PASS，68,518,670 cycles，761 ms。合併 K20 與 2048 words C 之後 90 MHz 不過（2024.1 −0.729 ns），SET_SHAPE 檢查改回兩拍、tile reader 的 burst 長度與 credit 改由暫存器提供、D-cache range walk 的掃描 pipeline 化之後：post-route WNS Vivado 2024.1 +0.157 ns、2024.2 +0.167 ns（TNS 都是 0）；兩個版本的 bitstream 上板都 5/5 PASS，60,443,567 cycles，671 ms。再縮短 CPU 的 EX（ALU）與 NPU 的 EW、vector writer、命令完成等路徑後改為 95 MHz：post-route WNS Vivado 2024.1 +0.095 ns、2024.2 +0.118 ns（TNS 都是 0，WHS +0.006 ns）；兩個版本的 bitstream 上板都 5/5 PASS，60,554,718 cycles，637 ms；另外 15 筆非公開輸入也全部 PASS。再修正 CPU 乘法器與 EW 的兩條路徑後改為 100 MHz：post-route WNS Vivado 2024.1 +0.041 ns、2024.2 +0.077 ns（TNS 都是 0，WHS +0.006 ns）；兩個版本的 bitstream 上板都 5/5 PASS，60,995,045 cycles，609 ms；15 筆非公開輸入也全部 PASS。
