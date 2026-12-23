@@ -3,6 +3,23 @@
 ## Additional Comment
 Please specify any additional comment you want the TAs to know when grading your project.
 
+### 執行前的設定：`project.mk`
+
+`Platform/sw/project.mk` 不在 git 裡（模板的 `.gitignore` 就排除了它），clone 之後要先建立，`make run` 才能編譯。在 repo 根目錄執行：
+
+```bash
+cd Platform
+cat > sw/project.mk <<'EOF'
+MODEL_DIR := models
+MODEL_FILE := bert_medium_int8.tflite
+MODEL_PROFILE := bert_stream_fe
+TENSOR_ARENA_SIZE := 8000000
+EOF
+make prog && make run
+```
+
+沒有設定模型時，本專案的韌體無法編譯，會出現找不到 `tensorflow/lite/c/common.h` 的錯誤。
+
 ### 優化：跳過常數 attention（A+）
 
 **問題**
