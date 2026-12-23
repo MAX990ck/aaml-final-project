@@ -8,6 +8,8 @@
 //   behind as async, and the drain of tile t runs behind tile t + 1 (RUN
 //          rs2[4]; C / Q half t % 2, CT slot t % 4; tiles with M * NB <= 512);
 //          the last tile is a plain RUN, so the layer ends with C written
+//   K split  two K chunks per tile, tiles t and t + 1 side by side in the C
+//          halves, the last chunk's drain behind (npu::GemmKSplit; ob = 0)
 // Each case of sim/vectors/fc_vectors.txt (gen_fc_vectors.cc, TFLM reference
 // outputs) runs in both modes; every C byte and the bytes around C are
 // checked, and the cycles of the whole layer are printed. AXI memory: read
@@ -23,6 +25,7 @@ module tb_npu_fc;
   localparam [31:0] A_AT  = 32'h0000_0000;
   localparam [31:0] B_AT  = 32'h0010_0000;
   localparam [31:0] Q_AT  = 32'h002f_0000;
+  localparam [31:0] QS_AT = 32'h002f_4000;     // bias + oa * sum(B) (mode 5)
   localparam [31:0] C_AT  = 32'h0030_0000;
   localparam [31:0] B2_AT = 32'h0040_0000;     // B as K x N (mode 4)
 
@@ -118,9 +121,10 @@ module tb_npu_fc;
   integer a_off, b_off, c_off, c_stride, a_stride, oa, ob;
   integer exp_c [0:262143];
   reg [7:0] guard;
+  integer ks_cases = 0;
 
   // tiling (npu::Gemm)
-  integer kb, mt_max, nb_max, nt_max, zp, nt_tiles, T, t, bank, cyc0, cyc_mode [0:4], case_err, abank, kxn_md;
+  integer kb, mt_max, nb_max, nt_max, zp, nt_tiles, T, t, bank, cyc0, cyc_mode [0:5], case_err, abank, kxn_md;
   integer tm0 [0:1023], tn0 [0:1023], tmt [0:1023], tnt [0:1023];
 
   task set_shape(input integer ti);
@@ -209,6 +213,53 @@ module tb_npu_fc;
         end
       end
       errors = errors + case_err;
+    end
+  endtask
+
+  // mode 5: K split in two chunks (npu::GemmKSplit): tiles t and t + 1
+  // accumulate side by side, one per C half (rs2[11]); each last chunk drains
+  // behind (rs2[4] without rs2[1]) in the background while the other half
+  // runs. No zero-point terms (CT / R hold one K tile): ob = 0, and oa *
+  // sum(B) goes into the bias (QS_AT).
+  integer kc, ch, u, k0, kl, stp, sbn;
+  task ks_run(input integer ti, input integer c, input integer last);
+    begin
+      k0 = c ? kc : 0;
+      kl = c ? K - kc : kc;
+      cmd(7'h00, tmt[ti], (tnt[ti] << 16) | kl);
+      cmd(7'h05, a_stride, c_stride);
+      cmd(7'h10, BASE + A_AT + a_off + tm0[ti] * a_stride + k0, 32'd0);
+      cmd(7'h05, K, c_stride);
+      cmd(7'h11, BASE + B_AT + b_off + tn0[ti] * K + k0,
+          ((stp % 2) << 3) | (((stp / 2) % 2) << 4));
+      if (c == 0) cmd(7'h12, BASE + QS_AT + 4 * tn0[ti], 32'd2 | ((ti % 2) << 3));
+      cmd(7'h13, BASE + C_AT + c_off + tm0[ti] * c_stride + tn0[ti],
+          ((stp % 2) << 3) | ((ti % 2) << 5) |
+          (c == 0 ? 32'h0a02 :                                  // INIT, background, C half
+                    (32'h0114 | (((stp / 2) % 2) << 6) | (last ? 32'h80 : 32'h200))));
+      stp = stp + 1;
+    end
+  endtask
+  task ks_all;
+    begin
+      for (n = 0; n < N; n = n + 1) begin
+        v = has_bias ? {u_mem.mem[Q_AT + 4*n + 3], u_mem.mem[Q_AT + 4*n + 2],
+                        u_mem.mem[Q_AT + 4*n + 1], u_mem.mem[Q_AT + 4*n]} : 0;
+        for (i = 0; i < K; i = i + 1) begin
+          sbn = $signed(u_mem.mem[B_AT + b_off + n * K + i]);
+          v = v + oa * sbn;
+        end
+        {u_mem.mem[QS_AT + 4*n + 3], u_mem.mem[QS_AT + 4*n + 2], u_mem.mem[QS_AT + 4*n + 1],
+         u_mem.mem[QS_AT + 4*n]} = v;
+      end
+      cyc0 = u_mem.cycle;
+      cmd(7'h01, ((act_max & 255) << 16) | ((act_min & 255) << 8) | (out_zp & 255), 32'd5);
+      cmd(7'h02, mult, shift);
+      stp = 0;
+      for (t = 0; t < T; t = t + 2)
+        for (ch = 0; ch < 2; ch = ch + 1)
+          for (u = t; u < t + 2 && u < T; u = u + 1)
+            ks_run(u, ch, ch == 1 && u + 1 == T);
     end
   endtask
 
@@ -305,10 +356,23 @@ module tb_npu_fc;
                  cs, M, K, N, T, md == 4 ? "KxN AC" : md == 3 ? "A + C " : md == 2 ? "behind" : md ? "async " : "sync  ", cyc_mode[md],
                  both_cyc, case_err);
       end
+      // mode 5: M <= 512 (the drains name R bank 1)
+      kc = ((K / 2 + 15) / 16) * 16;
+      if (ob == 0 && kc < K && mt_max <= 512) begin
+        tile((1024 / mt_max < 64) ? 1024 / mt_max : 64);
+        for (i = 0; i < M * c_stride + 16; i = i + 1) u_mem.mem[C_AT + i] = i * 37 + 5;
+        ks_all;
+        cyc_mode[5] = u_mem.cycle - cyc0;
+        check(5);
+        ks_cases = ks_cases + 1;
+        $display("case %0d FC M %0d K %0d N %0d (%0d tiles) K split: %0d cycles, %0d errors",
+                 cs, M, K, N, T, cyc_mode[5], case_err);
+      end
       $display("case %0d: async / sync = %0d %%, behind / async = %0d %%, A+C / behind = %0d %%, KxN / A+C = %0d %%", cs,
                cyc_mode[1] * 100 / cyc_mode[0], cyc_mode[2] * 100 / cyc_mode[1],
                cyc_mode[3] * 100 / cyc_mode[2], cyc_mode[4] * 100 / cyc_mode[3]);
     end
+    if (ks_cases == 0) begin errors = errors + 1; $display("ERROR: no K split case"); end
     $display("tb_npu_fc: %0d cases, model errors %0d, errors %0d -> %s", ncases, u_mem.errors, errors,
              (errors == 0 && u_mem.errors == 0) ? "PASS" : "FAIL");
     $finish;

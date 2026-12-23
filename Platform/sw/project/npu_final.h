@@ -56,7 +56,7 @@
 #define NPU_B_ASYNC 4u       // LOAD_B (either layout): returns at once, a RUN on
                              // the other bank overlaps it, other jobs wait for it
 #define NPU_BANK(b) ((uint32_t)(b) << 3)      // LOAD_B / RUN: B bank 0 / 1
-#define NPU_RUN_BEHIND (1u << 4)              // RUN: drain behind the next tile (D2)
+#define NPU_RUN_BEHIND (1u << 4)              // RUN with NPU_RUN_DRAIN: drain behind the next tile (D2)
 #define NPU_RUN_HALF(h) ((uint32_t)(h) << 5)  // RUN: C / Q half
 #define NPU_RUN_CT(c) ((uint32_t)(c) << 6)    // RUN: CT slot bit 1 (slot = {c, bank})
 #define NPU_B_CT(c) ((uint32_t)(c) << 4)      // LOAD_B: CT slot bit 1

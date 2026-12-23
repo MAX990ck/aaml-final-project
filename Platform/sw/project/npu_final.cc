@@ -1,11 +1,12 @@
 // Tiled GEMM driver for the final project NPU (npu_final.h).
 //
 // Tiling: K is not split (the zero-point terms need the whole K in one
-// tile), but for jobs prepared for it (GemmJob::ksplit, GemmKSplit). A is loaded once per M chunk (Mt rows: Mt * KB <= 8192 A words), B
-// and the biases once per (M chunk, N tile); N tiles are as wide as the B
-// buffer (NB * KB <= 128) and the C buffer (Mt * NB <= 1024) allow. For the
-// BERT layers (M = 125) this is one M chunk for K <= 1024, so every operand
-// is read once, and two chunks for K = 2048.
+// tile), but for jobs prepared for it (GemmJob::ksplit, GemmKSplit). A is
+// loaded once per M chunk (Mt rows: Mt * KB <= 8192 A words), B and the
+// biases once per (M chunk, N tile); N tiles are as wide as the B buffer
+// (NB * KB <= 128) and the C buffer (Mt * NB <= NPU_TILE_C_WORDS) allow. For
+// the BERT layers (M = 125) this is one M chunk for K <= 1024, so every
+// operand is read once, and two chunks for K = 2048.
 //
 // Coherence: the CPU waits on every NPU command, so each operand range is
 // cleaned (A, B activations) or flushed (C) once per job, and the loads / runs
@@ -128,10 +129,14 @@ namespace {
 // over the K chunks, the last one drains. The chunks go 0 .. n-1 in one pass
 // and n-1 .. 0 in the next, and chunk k sits in A region k % NPU_KS_REGIONS,
 // so the chunks around a turn are not read again. While step g computes in the background,
-// B of step g + 1 and A of step g + 2 load beside it. The zero-point terms
+// B of step g + 1 and A of step g + 2 load beside it. A RUN that drains
+// hands its drain over too (NPU_RUN_BEHIND: it writes C while the next steps
+// compute); the last one completes when its drain is out. The CT slot
+// alternates every two steps and the drains name R bank 1, so that the loads
+// (LOAD_A: R bank 0) do not wait for a drain. The zero-point terms
 // cannot be used (CT / R hold one K tile): ob = 0, and oa * sum(B) is in the
-// bias. On an NPU without NPU_RUN_BG for a RUN without a drain the result is
-// the same, only slower.
+// bias. Needs an NPU that takes NPU_RUN_BEHIND without NPU_RUN_INIT
+// (NPU_JobDecode run_db_now): an older one would drain the wrong C half.
 bool GemmKSplit(const GemmJob& j) {
   if (!KSplitOk(j.M, j.K, j.N, j.ob) || j.bias == nullptr || j.c_split != 0) return false;
   const int nk = j.K / NPU_KS_K, steps = nk * (j.N / NPU_KS_N);
@@ -151,6 +156,7 @@ bool GemmKSplit(const GemmJob& j) {
     return s;
   };
   auto group = [&](const Step& s) { return s.n * NPU_KS_G + s.g; };
+  auto index = [&](const Step& s) { return (s.n * nk + s.k) * NPU_KS_G + s.g; };   // of the step: g below
   // A regions: the chunk in each and its parts there (rows in NPU_KS_PARTS
   // parts: an async load of a part fits beside a step's B load)
   const int prow = CeilDiv(j.M, NPU_KS_PARTS);
@@ -193,7 +199,7 @@ bool GemmKSplit(const GemmJob& j) {
   };
   auto load_b = [&](const Step& s, int bank, uint32_t fl) -> uint32_t {
     return NPU_CMD(NPU_LOAD_B, (uintptr_t)(j.b + (group(s) * nk + s.chunk) * (NPU_KS_N * NPU_KS_K)),
-                   NPU_BANK(bank) | fl);
+                   NPU_BANK(bank) | NPU_B_CT((index(s) >> 1) & 1) | fl);
   };
 
   const uint32_t act = ((uint32_t)(j.act_max & 0xff) << 16) |
@@ -217,8 +223,8 @@ bool GemmKSplit(const GemmJob& j) {
       r |= NPU_CMD(NPU_LOAD_Q, (uintptr_t)(j.bias + group(s) * NPU_KS_N),
                    NPU_Q_BIAS_ONLY | NPU_Q_HALF(s.g));
     if (drain) {
-      // this RUN waits for its drain: the next step's B loads beside it (its
-      // A chunk is the same one: the other group's, or the next pass's first)
+      // the next step's B loads beside this RUN (its A chunk is the same one:
+      // the other group's, or the next pass's first)
       if (g + 1 < steps) {
         r |= load_b(s1, bank ^ 1, NPU_B_ASYNC);
       }
@@ -228,8 +234,12 @@ bool GemmKSplit(const GemmJob& j) {
       }
     }
     r |= NPU_CMD(NPU_RUN, (uintptr_t)(j.c + group(s) * NPU_KS_N),
-                 (s.k == 0 ? NPU_RUN_INIT : 0u) | (drain ? NPU_RUN_DRAIN : NPU_RUN_BG) |
-                     NPU_BANK(bank) | NPU_RUN_CHALF | NPU_RUN_HALF(s.g) |
+                 (s.k == 0 ? NPU_RUN_INIT : 0u) |
+                     (!drain ? NPU_RUN_BG | NPU_RUN_CHALF
+                             : NPU_RUN_DRAIN | NPU_RUN_BEHIND | NPU_RUN_CT((g >> 1) & 1) |
+                                   NPU_RUN_RBANK(1) |
+                                   (g + 1 < steps ? NPU_RUN_BG : NPU_RUN_WAIT)) |
+                     NPU_BANK(bank) | NPU_RUN_HALF(s.g) |
                      NPU_RUN_ABASE((s.chunk % NPU_KS_REGIONS) * rw));
     if (!drain) {
       r |= load_b(s1, bank ^ 1, NPU_B_ASYNC);

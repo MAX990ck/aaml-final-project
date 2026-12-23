@@ -95,7 +95,7 @@ FFN Down 的 FC 是 125×2048×512，A（輸入）有 250 KiB，NPU 的 A buffer
 4. **Fallback**：NPU 指令失敗時，把 A 還原成 TFLM 的排列，交回原本的 kernel 計算。
 
 **正確性**
-host 模型上 5 筆公開測資的輸出，和關閉 K-split 時逐 byte 相同；另外 40 筆隨機與邊界輸入和純 TFLM kernel 逐位元相同；故意注入 NPU 失敗時 fallback 結果也正確。用真實 driver 命令在 RTL 上跑一層 FFN Up → Down，8 MiB 記憶體和預期零差異。上板測試 5 筆公開測資，output[0] 和 output[1] 全部 PASS。post-route WNS +0.390 ns。編譯時加 `-DFFN_KSPLIT=0` 可以關閉這個優化（需搭配新的 bitstream；舊 bitstream 結果正確但較慢）。
+host 模型上 5 筆公開測資的輸出，和關閉 K-split 時逐 byte 相同；另外 40 筆隨機與邊界輸入和純 TFLM kernel 逐位元相同；故意注入 NPU 失敗時 fallback 結果也正確。用真實 driver 命令在 RTL 上跑一層 FFN Up → Down，8 MiB 記憶體和預期零差異。上板測試 5 筆公開測資，output[0] 和 output[1] 全部 PASS。post-route WNS +0.390 ns。編譯時加 `-DFFN_KSPLIT=0` 可以關閉這個優化（需搭配新的 bitstream；加上後面的「最後一塊的寫回也放到背景」之後，配舊 bitstream 會算錯）。
 
 **效果**
 5 筆公開測資總時間從 1119 ms 降到 1089 ms，減少約 2.7%。
@@ -339,5 +339,27 @@ CPU 與 NPU 共用同一個時脈（`platform_config.h` 的 `PLATFORM_CLOCK_HZ`�
 | 90 MHz，合併 K20／2048 words C，SET_SHAPE 兩拍、tile reader 暫存、range walk pipeline | 60,443,567 | 671 ms |
 | 95 MHz，ALU 單一 carry chain、BTB／EW／vector writer／命令完成的暫存 | 60,554,718 | 637 ms |
 | 100 MHz，乘法器運算元、softmax 乘法 pipeline、EW 下一個 X 位址 | 60,995,045 | 609 ms |
+| 100 MHz，FFN Down 最後一塊的寫回放到背景（下一節） | 60,439,039 | 604 ms |
 
 時脈提高後 DDR（MIG 81.25 MHz）相對變慢，cycle 數多約 1.1%，總時間減少約 18%。合併 ffn-ksplit 並修正 row terms 的 padding 後，80 MHz 的 post-route WNS：Vivado 2024.1 為 +0.422 ns，Vivado 2024.2 為 +0.281 ns（TNS 都是 0）；上板 5/5 PASS，67,989,427 cycles，849 ms。同一版本重新建置的結果完全一樣。CPU 管線化後改為 85 MHz：post-route WNS Vivado 2024.1 +0.071 ns、2024.2 +0.113 ns（TNS 都是 0）；上板 5/5 PASS，68,317,323 cycles，803 ms。再縮短 D-cache 的兩條路徑後改為 90 MHz：post-route WNS Vivado 2024.1 +0.045 ns、2024.2 +0.069 ns（TNS 都是 0）；兩個版本的 bitstream 上板都 5/5 PASS，68,518,670 cycles，761 ms。合併 K20 與 2048 words C 之後 90 MHz 不過（2024.1 −0.729 ns），SET_SHAPE 檢查改回兩拍、tile reader 的 burst 長度與 credit 改由暫存器提供、D-cache range walk 的掃描 pipeline 化之後：post-route WNS Vivado 2024.1 +0.157 ns、2024.2 +0.167 ns（TNS 都是 0）；兩個版本的 bitstream 上板都 5/5 PASS，60,443,567 cycles，671 ms。再縮短 CPU 的 EX（ALU）與 NPU 的 EW、vector writer、命令完成等路徑後改為 95 MHz：post-route WNS Vivado 2024.1 +0.095 ns、2024.2 +0.118 ns（TNS 都是 0，WHS +0.006 ns）；兩個版本的 bitstream 上板都 5/5 PASS，60,554,718 cycles，637 ms；另外 15 筆非公開輸入也全部 PASS。再修正 CPU 乘法器與 EW 的兩條路徑後改為 100 MHz：post-route WNS Vivado 2024.1 +0.041 ns、2024.2 +0.077 ns（TNS 都是 0，WHS +0.006 ns）；兩個版本的 bitstream 上板都 5/5 PASS，60,995,045 cycles，609 ms；15 筆非公開輸入也全部 PASS。
+
+### 優化：FFN Down 最後一塊的寫回也放到背景
+
+**問題**
+FFN Down 依 K 切塊後（K-split），中間塊已經在背景計算，但每組 N 的最後一個 K 塊要等 requant 並寫回記憶體之後，RUN 才完成。這段時間陣列只能空等，不能接著算下一組 N。
+
+**修改內容**
+1. **RTL**（`NPU_JobDecode.v`，一個條件）：drain behind（RUN 的 rs2[4]）原本只接受同時是第一個也是最後一個 K 塊的 RUN（rs2[2:1] = 3），現在只要是最後一塊（rs2[2] = 1）就可以。它接著用前幾塊以 rs2[11] 累加的那半個 C。
+2. **driver**（`npu_final.cc` 的 `GemmKSplit`）：最後一塊改用 `NPU_RUN_BEHIND`，寫回時下一組已經開始計算。CT slot 每兩步交替，drain 指定 R bank 1，讓後面的 LOAD_B / LOAD_A 不必等寫回。整層的最後一個 RUN 仍等自己寫完才完成。
+3. **時序**（`ID_Reg.v`、`Decode.v`、`Backend_top.v`）：EX 的分支比較結果原本在同一拍控制 ID 階段全部暫存器的 enable。`pc`、`pc4` 只在指令有效時才會用到，flush 時 `valid` 和 `inst` 已清成 0，所以這兩個不必跟著清，enable 改用不含 flush 的 `pc_en`。這樣分支比較少接 64 個暫存器。
+
+新 driver 必須搭配新的 bitstream，配舊的會從錯的半個 C 寫回，結果錯誤。舊 driver 配新的 bitstream 沒有問題。
+
+**正確性**
+`tb_npu_fc` 新增 K 切塊的模式，輸出和 TFLM reference 逐 byte 相同（舊 RTL 在這個模式會失敗）；`tb_gemm_core`、`tb_npu`、`tb_npu_ew` 全部通過。host 模型上 5 筆公開測資全部 PASS。CPU 的修改用 `soc_sim` 的三支程式確認，總 cycle 數和 D-cache 寫回次數都和修改前相同。上板測試 5 筆公開測資，output[0] 和 output[1] 全部 PASS。
+
+**效果**
+5 筆公開測資從 60,995,045 降到 60,439,039 cycles（609.9 ms → 604.4 ms），減少約 0.9%。post-route WNS（Vivado 2024.1）從 +0.041 ns 變成 +0.191 ns，TNS 0；只改 drain、不改 CPU 時是 −0.150 ns，不能使用。
+
+**修改的檔案**
+`Platform/hw/srcs/NPU_JobDecode.v`、`Platform/hw/srcs/NPU.v`（只有註解）、`Platform/hw/srcs/README.md`、`Platform/hw/srcs/sources_1/imports/ID_Reg.v`、`Decode.v`、`Backend_top.v`、`Platform/sw/project/npu_final.cc`、`Platform/hw/sim/host_npu/npu_model.cc`、`Platform/hw/sim/tb_npu_fc.v`

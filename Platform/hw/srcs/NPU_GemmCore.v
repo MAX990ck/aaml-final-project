@@ -9,12 +9,12 @@
 //          (ROWS != 16: each bank split by word parity, and a gearbox takes
 //          the row's ROWS bytes from words W and W + 1)
 //   b_we -> B buf (4 banks x 128b) --128b/wrow-->  w_in / w_shift
-//                                   NPU_PEArray 16 x 16 (WS, pack2)
+//                                   NPU_PEArray ROWS x 16 (WS, pack2)
 //                                          | psum, column pair c late by c
 //                                       deskew
 //                                          | 16 x 21b, cycle t + ALIGN
 //   C buf (int32, 16 per word) <-- C = init ? psum : C + psum   (tag pipeline)
-//   q_we -> Q buf (bias, mult, shift; 4 lanes)
+//   q_we -> Q buf (bias; 4 lanes)
 //   ct_* -> CT buf (column zero-point term; 4 lanes), r_we -> R buf (row term)
 //   drain: C word + Q + CT + R -> bias sum -> 4 x NPU_PPU -> out FIFO
 //          -> out_data (4 x int8)
@@ -63,7 +63,7 @@
 //      (mult / shift = cfg_mult / cfg_shift);
 //      without cfg_drain, only C is updated (later k tiles follow).
 //   2. Acceptance: start is a pulse while busy is low (config sampled).
-//   3. Stability: buffers and quant params stay while busy.
+//   3. Stability: the buffers a job or its drain reads stay until it is done.
 //   4. Timing: see above; out_valid / out_ready is a valid-ready stream.
 //   5. Done: done pulses once, after the last output left the FIFO (or the
 //      last C write when not draining); with cfg_db, at the hand-over
@@ -142,7 +142,7 @@ module NPU_GemmCore #(
   input      [B_AW-2:0]     b_waddr,            // {bank, word in the 4 row banks}
   input      [15:0]         b_wbe,              // byte enables (same for all banks)
   input      [4*128-1:0]    b_wdata,            // bank j data at [128j +: 128]
-  input                     q_we,               // quant param write
+  input                     q_we,               // Q (bias) write
   input      [Q_AW+1:0]     q_waddr,            // channel
   input      [31:0]         q_wdata,            // bias
   input      [3:0]          ct_we,              // CT write, one bit per lane
@@ -578,9 +578,8 @@ module NPU_GemmCore #(
   end
 
   // ---------------- CT buffer (column term): 4 lanes, written by the B loader ----------------
-  // One read port: the loader's read-modify-write (B_KXN, while no drain
-  // runs: NPU.v loads B_KXN tiles synchronously and after any drain), or
-  // the drain, from its own slot.
+  // Only the drain reads it, from its own slot (the loader keeps the B_KXN
+  // column sums itself), so a load can write another slot meanwhile.
   reg  [31:0]          ct_mem0 [0:(4<<CT_AW)-1];
   reg  [31:0]          ct_mem1 [0:(4<<CT_AW)-1];
   reg  [31:0]          ct_mem2 [0:(4<<CT_AW)-1];

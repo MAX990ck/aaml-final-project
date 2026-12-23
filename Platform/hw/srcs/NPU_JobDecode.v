@@ -128,8 +128,9 @@ module NPU_JobDecode (
 
   // ---------------- refused jobs ----------------
   // a RUN with drain behind needs the shape to fit half a C (M * NB <= 1024)
-  // and half a Q (NB <= 64)
-  assign run_db_now = is_run && c_rs2[4] && (c_rs2[2:1] == 2'b11);
+  // and half a Q (NB <= 64). Without rs2[1] it is the last K tile of a K
+  // split: its C half holds the sums of the tiles before
+  assign run_db_now = is_run && c_rs2[4] && c_rs2[2];
   // R bank 1 (LOAD_A rs2[3], RUN rs2[8]) holds rows 512.. of bank 0: M <= 512
   wire rbank_bad = (m_r > 10'd512) &&
                    ((is_ld_a && !c_rs2[1] && c_rs2[3]) || (is_run && c_rs2[8]));

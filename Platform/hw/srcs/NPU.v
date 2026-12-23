@@ -4,8 +4,8 @@
 // Description: Final project NPU: an int8 GEMM coprocessor (CUSTOM-0) for the
 // FULLY_CONNECTED and BATCH_MATMUL layers of BERT. The CPU drives it with
 // custom instructions (blocking, or queued: "Command queue"): it sets the
-// shape and the quantization of a tile, loads A, B and the per-channel quant
-// params into on-chip buffers (2-D DMA, any alignment, with the hardware
+// shape and the quantization of a tile, loads A, B and the per-channel
+// biases into on-chip buffers (2-D DMA, any alignment, with the hardware
 // zero-point sums), then runs the tile; the int8 result goes back to memory
 // row by row. While a direct command runs the CPU waits on it, and the
 // D-cache is kept coherent through the coherence port (range clean / flush,
@@ -99,7 +99,9 @@
 //                  rs2[4]: the drain is handed over as below, but the
 //                  command completes only when it is out (the last tile:
 //                  its compute overlaps the previous drain).
-//                  rs2[4] = 1 with rs2[2:1] = 3: drain behind (D2): the
+//                  rs2[4] = 1 with rs2[2] = 1: drain behind (D2; the last K
+//                  tile of a K split too, on the C half rs2[5] its tiles
+//                  before accumulated in with rs2[11]): the
 //                  command completes once the rows are streamed and the
 //                  drain is handed over (after the previous one is out);
 //                  the drain writes C on its own while the next jobs run.

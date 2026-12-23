@@ -225,8 +225,10 @@ uint32_t Npu(uint32_t f7, uintptr_t rs1, uintptr_t rs2) {
       const uint32_t qh = (rs2 >> 5) & 1;            // Q half of the drain (and C half with rs2[11])
       const bool hs = (rs2 >> 11) & 1;               // one C half without drain behind
       if (drain && qh && n_ > 1024) return kErr;
-      if (hs && ((rs2 & 16) || toa || m_ * ((n_ + 15) / 16) > 1024 || n_ > 1024)) return kErr;
-      const uint32_t coff = hs ? qh * 1024 : 0;      // Cacc columns of that half
+      const bool db = drain && ((rs2 >> 4) & 1);     // drain behind: C half too
+      if (hs && ((rs2 & 16) || toa)) return kErr;
+      if ((hs || db) && (m_ * ((n_ + 15) / 16) > 1024 || n_ > 1024)) return kErr;
+      const uint32_t coff = (hs || db) ? qh * 1024 : 0;   // Cacc columns of that half
       const uint32_t abase = (rs2 >> 16) & 0x1fff;   // A word of A[0][0]
       int8_t* c = reinterpret_cast<int8_t*>(rs1);
       const uint32_t cs = cst_ ? cst_ : n_, kb = (k_ + 15) / 16, nbw = (n_ + 15) / 16;
