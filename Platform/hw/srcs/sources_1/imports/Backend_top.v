@@ -270,6 +270,7 @@ wire [31:0] inst_pc_p4 = inst_pc_i + 32'd4;
 
 Decode m_ID(
     .clk             (clk), .rst_n           (rst_n), .en              (ID_en), .clear           (ID_clear),
+    .pc_en           (pc_en),
     .inst_valid_i    (inst_rdy_i), .pc_i            (inst_pc_i), .pc_p4_i         (inst_pc_p4), .inst_i          (inst_i),
     .pc_valid_o      (ID_pc_valid_out), .pc_o            (ID_pc_out), .pc_p4_o         (ID_pc_p4_out), .inst_o          (ID_inst_out),
     .rs1_o           (decode_rs1), .rs2_o           (decode_rs2), .rs3_o           (decode_rs3), .rd_o            (decode_rd),
