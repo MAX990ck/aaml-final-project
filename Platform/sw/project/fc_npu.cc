@@ -33,6 +33,13 @@ using tflite::kFullyConnectedOutputTensor;
 struct OpData {
   OpDataFullyConnected fc;  // first: TFLM's Prepare / Eval use it as theirs
   bool npu;                 // int8 path on the NPU
+  // the node's job, made at its first use in an Invoke and kept: the tensors
+  // do not move and the shapes do not change until the next Prepare
+  bool ready;
+  bool fused;               // the output layout below is folded in (LayoutFc)
+  npu::GemmJob job;         // FcJob, C as the node's own output tensor
+  int8_t* c;                // C of the folded layout
+  int ldc, c_split, c_split_stride;
 };
 
 TfLiteRegistration& Reference() {
@@ -54,6 +61,7 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
   NPU_TRACE("PREP FC %d: tensors\n", prep_id);
   OpData* data = static_cast<OpData*>(node->user_data);
   data->npu = false;
+  data->ready = false;
 
   tflite::MicroContext* micro_context = tflite::GetMicroContext(context);
   TfLiteTensor* input = micro_context->AllocateTempInputTensor(node, kFullyConnectedInputTensor);
@@ -105,8 +113,8 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
   return kTfLiteOk;
 }
 
-// the NPU job of the node (int8 path), input `alt` when not null
-void FcJob(TfLiteContext* context, const TfLiteNode* node, const int8_t* alt, npu::GemmJob* jp) {
+// the NPU job of the node (int8 path)
+void FcJob(TfLiteContext* context, const TfLiteNode* node, npu::GemmJob* jp) {
   const OpData* data = static_cast<const OpData*>(node->user_data);
   const TfLiteEvalTensor* input =
       tflite::micro::GetEvalInput(context, node, kFullyConnectedInputTensor);
@@ -122,7 +130,7 @@ void FcJob(TfLiteContext* context, const TfLiteNode* node, const int8_t* alt, np
   const int M = tflite::micro::GetTensorShape(input).FlatSize() / K;
   const OpDataFullyConnected& q = data->fc;
   npu::GemmJob& j = *jp;
-  j.a = alt != nullptr ? alt : tflite::micro::GetTensorData<int8_t>(input);
+  j.a = tflite::micro::GetTensorData<int8_t>(input);
   j.lda = K;
   j.b = tflite::micro::GetTensorData<int8_t>(filter);
   j.b_kxn = false;
@@ -149,11 +157,26 @@ void FcJob(TfLiteContext* context, const TfLiteNode* node, const int8_t* alt, np
   j.a_tensor = node->inputs->data[kFullyConnectedInputTensor];
 }
 
+// The kept job of the node (int8 path). Only from Eval: in Prepare the
+// tensors have no memory yet.
+const OpData& KeptJob(TfLiteContext* context, const TfLiteNode* node) {
+  OpData* d = static_cast<OpData*>(node->user_data);
+  if (!d->ready) {
+    d->job = npu::GemmJob();
+    FcJob(context, node, &d->job);
+    // RESHAPE + TRANSPOSE after it folded into the C layout (layout_fuse.h)
+    d->fused = LayoutFc(context, node, FcNpuReadsInputFirst(context, node), &d->c, &d->ldc,
+                        &d->c_split, &d->c_split_stride);
+    d->ready = true;
+  }
+  return *d;
+}
+
 // KSplitBuild: the job of a FULLY_CONNECTED of ours on the NPU
 bool KSplitFcJob(TfLiteContext* context, const TfLiteNode* node, npu::GemmJob* j) {
   const OpData* data = static_cast<const OpData*>(node->user_data);
   if (data == nullptr || !data->npu) return false;
-  FcJob(context, node, nullptr, j);
+  FcJob(context, node, j);
   return true;
 }
 
@@ -164,12 +187,17 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
   // the input in a scratch buffer (layout_fuse.h: context form)
   const int8_t* alt = LayoutFcInput(context, node);
   if (data->npu) {
-    npu::GemmJob j;
-    FcJob(context, node, alt, &j);
+    const OpData& kept = KeptJob(context, node);
+    npu::GemmJob j = kept.job;
+    if (alt != nullptr) j.a = alt;
+    const bool fused = kept.fused;
+    if (fused) {
+      j.c = kept.c;
+      j.ldc = kept.ldc;
+      j.c_split = kept.c_split;
+      j.c_split_stride = kept.c_split_stride;
+    }
     FcPrefetchNext(context, node);                 // the next FC's first B tile, during the last RUN
-    // RESHAPE + TRANSPOSE after it folded into the C layout (layout_fuse.h)
-    const bool fused = LayoutFc(context, node, FcNpuReadsInputFirst(context, node), &j.c, &j.ldc,
-                                &j.c_split, &j.c_split_stride);
     // an FFN pair: the first FC writes K chunks, the second reads them
     const bool chunked = !fused && KSplitUp(node, &j);
     KSplitUpDone(node, false);
@@ -224,9 +252,7 @@ void FcPrefetchNext(TfLiteContext* context, const TfLiteNode* node) {
       if (data == nullptr || !data->npu || g.nar[k].registration == nullptr ||
           g.nar[k].registration->invoke != Eval)
         return;
-      static npu::GemmJob j;
-      j = npu::GemmJob();                      // FcJob does not set every field (ksplit)
-      FcJob(context, n, nullptr, &j);
+      npu::GemmJob j = KeptJob(context, n).job;
       KSplitDown(n, true, &j);
       npu::SetPrefetch(&j);
       return;
@@ -240,8 +266,7 @@ void FcPrefetchNext(TfLiteContext* context, const TfLiteNode* node) {
 bool FcNpuRunTo(TfLiteContext* context, const TfLiteNode* node, int8_t* out) {
   const OpData* data = static_cast<const OpData*>(node->user_data);
   if (data == nullptr || !data->npu) return false;
-  npu::GemmJob j;
-  FcJob(context, node, nullptr, &j);
+  npu::GemmJob j = KeptJob(context, node).job;
   if (!LayoutFc(context, node, true, &j.c, &j.ldc, &j.c_split, &j.c_split_stride)) return false;
   j.c = out;
   if (!npu::Gemm(j)) return false;
@@ -253,8 +278,8 @@ bool FcNpuRunRows(TfLiteContext* context, const TfLiteNode* node, const int8_t* 
                   int8_t* out) {
   const OpData* data = static_cast<const OpData*>(node->user_data);
   if (data == nullptr || !data->npu || a == nullptr || out == nullptr || rows < 1) return false;
-  npu::GemmJob j;
-  FcJob(context, node, a, &j);
+  npu::GemmJob j = KeptJob(context, node).job;
+  j.a = a;
   j.M = rows;
   j.c = out;
   j.ldc = j.N;

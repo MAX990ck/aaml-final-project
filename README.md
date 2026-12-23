@@ -340,6 +340,7 @@ CPU 與 NPU 共用同一個時脈（`platform_config.h` 的 `PLATFORM_CLOCK_HZ`�
 | 95 MHz，ALU 單一 carry chain、BTB／EW／vector writer／命令完成的暫存 | 60,554,718 | 637 ms |
 | 100 MHz，乘法器運算元、softmax 乘法 pipeline、EW 下一個 X 位址 | 60,995,045 | 609 ms |
 | 100 MHz，FFN Down 最後一塊的寫回放到背景（下一節） | 60,439,039 | 604 ms |
+| 100 MHz，FC / BATCH_MATMUL 的 job 只算一次（最後一節） | 59,167,822 | 591 ms |
 
 時脈提高後 DDR（MIG 81.25 MHz）相對變慢，cycle 數多約 1.1%，總時間減少約 18%。合併 ffn-ksplit 並修正 row terms 的 padding 後，80 MHz 的 post-route WNS：Vivado 2024.1 為 +0.422 ns，Vivado 2024.2 為 +0.281 ns（TNS 都是 0）；上板 5/5 PASS，67,989,427 cycles，849 ms。同一版本重新建置的結果完全一樣。CPU 管線化後改為 85 MHz：post-route WNS Vivado 2024.1 +0.071 ns、2024.2 +0.113 ns（TNS 都是 0）；上板 5/5 PASS，68,317,323 cycles，803 ms。再縮短 D-cache 的兩條路徑後改為 90 MHz：post-route WNS Vivado 2024.1 +0.045 ns、2024.2 +0.069 ns（TNS 都是 0）；兩個版本的 bitstream 上板都 5/5 PASS，68,518,670 cycles，761 ms。合併 K20 與 2048 words C 之後 90 MHz 不過（2024.1 −0.729 ns），SET_SHAPE 檢查改回兩拍、tile reader 的 burst 長度與 credit 改由暫存器提供、D-cache range walk 的掃描 pipeline 化之後：post-route WNS Vivado 2024.1 +0.157 ns、2024.2 +0.167 ns（TNS 都是 0）；兩個版本的 bitstream 上板都 5/5 PASS，60,443,567 cycles，671 ms。再縮短 CPU 的 EX（ALU）與 NPU 的 EW、vector writer、命令完成等路徑後改為 95 MHz：post-route WNS Vivado 2024.1 +0.095 ns、2024.2 +0.118 ns（TNS 都是 0，WHS +0.006 ns）；兩個版本的 bitstream 上板都 5/5 PASS，60,554,718 cycles，637 ms；另外 15 筆非公開輸入也全部 PASS。再修正 CPU 乘法器與 EW 的兩條路徑後改為 100 MHz：post-route WNS Vivado 2024.1 +0.041 ns、2024.2 +0.077 ns（TNS 都是 0，WHS +0.006 ns）；兩個版本的 bitstream 上板都 5/5 PASS，60,995,045 cycles，609 ms；15 筆非公開輸入也全部 PASS。
 
@@ -363,3 +364,24 @@ FFN Down 依 K 切塊後（K-split），中間塊已經在背景計算，但每�
 
 **修改的檔案**
 `Platform/hw/srcs/NPU_JobDecode.v`、`Platform/hw/srcs/NPU.v`（只有註解）、`Platform/hw/srcs/README.md`、`Platform/hw/srcs/sources_1/imports/ID_Reg.v`、`Decode.v`、`Backend_top.v`、`Platform/sw/project/npu_final.cc`、`Platform/hw/sim/host_npu/npu_model.cc`、`Platform/hw/sim/tb_npu_fc.v`
+
+### 優化：FC 與 BATCH_MATMUL 的 job 只算一次
+
+**問題**
+每次 Eval 都要從 TFLM 的 tensor 重新取得位址、形狀和量化參數，組成給 NPU 的 `GemmJob`；FC 還會替下一個 FC 再組一次（預先載入權重用）。這段時間 NPU 大多沒有工作。板上量測，一個 FC 送出第一個 NPU 指令前要花 8k～19k cycles。把同一段連跑兩次，V 的 FC 從 10.7k 降到 4.2k，只清 I-cache 又回到 11.5k，所以有一大部分是從 DDR 重新載入程式碼。
+
+**修改內容**
+1. **FC**（`fc_npu.cc`）：job 和摺進輸出的 RESHAPE / TRANSPOSE layout 在第一次 Eval 時算好，存在 node 的 `OpData`（`KeptJob`），之後直接用。下一個 FC 的預先載入也用同一份。
+2. **BATCH_MATMUL**（`batch_matmul.cc`）：`BatchMatMulNpuJob` 同樣只算一次。`NpuBatchMatMul` 原本自己重寫一份相同的檢查與設定，改成直接呼叫它。
+3. **何時重算**：Prepare 會清掉記錄，重新 `AllocateTensors` 之後會再算一次。不能在 Prepare 就先算，那時 tensor 還沒有記憶體位址。每次推論會變的部分（context 的 scratch buffer、K 切塊的狀態）仍然每次判斷。
+
+只改軟體，bitstream 不變。
+
+**正確性**
+host 模型上，5 筆公開測資送給 NPU 的命令序列（遮掉主機位址後）和修改前完全相同；另外 270 筆隨機輸入，加上公開測資與遮罩等邊界情況，輸出和 TFLM 原本的 kernel 逐位元相同。上板測試 5 筆公開測資，output[0] 和 output[1] 全部 PASS。
+
+**效果**
+同一個 bitstream 上，5 筆公開測資從 60,438,095 降到 59,167,822 cycles（604.4 ms → 591.7 ms），減少約 2.1%。
+
+**修改的檔案**
+`Platform/sw/project/fc_npu.cc`、`Platform/sw/tflm_patches/tensorflow/lite/micro/kernels/batch_matmul.cc`

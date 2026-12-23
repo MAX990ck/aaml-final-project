@@ -34,6 +34,8 @@ limitations under the License.
 #include "fc_npu.h"       // FcPrefetchNext: the FC after AV
 
 namespace tflite {
+bool BatchMatMulNpuJob(TfLiteContext* context, TfLiteNode* node, npu::GemmJob* j, int* heads);
+
 namespace {
 
 constexpr int kInputLhsTensor = 0;
@@ -65,6 +67,12 @@ struct OpData {
   bool rhs_is_transposed;
   bool lhs_is_constant_tensor;
   bool rhs_is_constant_tensor;
+
+  // The NPU job of head 0 (BatchMatMulNpuJob), made at its first use in an
+  // Invoke and kept: the tensors do not move until the next Prepare.
+  enum { kNpuUnknown, kNpuYes, kNpuNo } npu_state;
+  npu::GemmJob npu_job;
+  int npu_heads;
 };
 
 struct OpContext {
@@ -331,6 +339,7 @@ TfLiteStatus BatchMatMulPrepare(TfLiteContext* context, TfLiteNode* node) {
   TF_LITE_ENSURE_OK(context, InitializeTemporaries(context, node, op_context));
 
   OpData* op_data = op_context.op_data;
+  op_data->npu_state = OpData::kNpuUnknown;
   // If the RHS is constant, we only transpose once.
   op_data->rhs_is_transposed = false;
   op_data->lhs_is_constant_tensor = IsConstantTensor(lhs_data);
@@ -479,58 +488,22 @@ TfLiteStatus EvalInt16(TfLiteContext* context, const OpData& data,
 // MultiplyByQuantizedMultiplier. Returns false if the CPU must do it.
 // Returns 1 done, 0 not done (nothing written), -1 failed after writing the
 // fused layout (layout_fuse.h: the Invoke fails).
-int NpuBatchMatMul(TfLiteContext* context, const TfLiteNode* node, const OpData& op_data,
-                   const TfLiteEvalTensor* lhs, const TfLiteEvalTensor* rhs,
-                   TfLiteEvalTensor* output, bool adj_x, bool adj_y) {
-  if (lhs->type != kTfLiteInt8 || rhs->type != kTfLiteInt8 || output->type != kTfLiteInt8 ||
-      adj_x || op_data.quantization == nullptr) {
-    return false;
-  }
-  const RuntimeShape ls = tflite::micro::GetTensorShape(lhs);
-  const RuntimeShape rs = tflite::micro::GetTensorShape(rhs);
-  const int rank = ls.DimensionsCount();
-  if (rank < 2 || rs.DimensionsCount() != rank) return false;
-  int batches = 1;
-  for (int i = 0; i < rank - 2; ++i) {
-    if (ls.Dims(i) != rs.Dims(i)) return false;   // no broadcasting here
-    batches *= ls.Dims(i);
-  }
-  const int M = ls.Dims(rank - 2);
-  const int K = ls.Dims(rank - 1);
-  const int N = adj_y ? rs.Dims(rank - 2) : rs.Dims(rank - 1);
-  if ((adj_y ? rs.Dims(rank - 1) : rs.Dims(rank - 2)) != K) return false;
-  if (!npu::GemmSupported(M, K, N, true)) return false;
-
-  const QuantizationOpData& q = *op_data.quantization;
-  const int8_t* a = tflite::micro::GetTensorData<int8_t>(lhs);
-  const int8_t* b = tflite::micro::GetTensorData<int8_t>(rhs);
-  int8_t* c = tflite::micro::GetTensorData<int8_t>(output);
+int NpuBatchMatMul(TfLiteContext* context, TfLiteNode* node) {
+  npu::GemmJob j;
+  int batches = 0;
+  if (!BatchMatMulNpuJob(context, node, &j, &batches)) return 0;
+  const int M = j.M, K = j.K, N = j.N;
+  const int8_t* a = j.a;
+  const int8_t* b = j.b;
+  int8_t* c = j.c;
   int ldc = N, head = M * N;
   const bool fused = LayoutBmm(context, node, a, (uint32_t)(batches * M * K), b,
                                (uint32_t)(batches * K * N), &c, &ldc, &head);
+  j.ldc = ldc;
   // coherence once for the whole op: the operands are activations
   npu::CacheClean(a, (uint32_t)(batches * M * K));
   npu::CacheClean(b, (uint32_t)(batches * K * N));
   npu::CacheFlush(c, (uint32_t)(batches * M * N));   // same span in either layout
-  npu::GemmJob j;
-  j.lda = K;
-  j.b_kxn = !adj_y;
-  j.ldb = adj_y ? K : N;
-  j.bias = nullptr;
-  j.ldc = ldc;
-  j.M = M;
-  j.K = K;
-  j.N = N;
-  j.oa = -q.lhs_zero_point;   // EvalInt8: input_offset
-  j.ob = -q.rhs_zero_point;   // weights_offset
-  j.out_zp = q.output_zero_point;
-  j.act_min = q.output_activation_min;
-  j.act_max = q.output_activation_max;
-  j.mult = q.output_multiplier;
-  j.shift = q.output_shift;
-  j.coh_a = false;
-  j.coh_b = false;
-  j.coh_c = false;
   // the heads as one tile stream (npu::GemmBatch): the next head's loads
   // and compute overlap the previous drain
   constexpr int kMaxHeads = 64;
@@ -557,11 +530,9 @@ TfLiteStatus BatchMatMulEval(TfLiteContext* context, TfLiteNode* node) {
   if (cst != 0) return cst > 0 ? kTfLiteOk : kTfLiteError;
   const int att = AttnOnChip(context, node);   // QK .. AV of one attention on chip
   if (att != 0) return att > 0 ? kTfLiteOk : kTfLiteError;
-  EvalOpContext op_context(context, node);
-  const int npu_done = NpuBatchMatMul(context, node, *op_context.op_data, op_context.lhs,
-                                      op_context.rhs, op_context.output,
-                                      op_context.params->adj_x, op_context.params->adj_y);
+  const int npu_done = NpuBatchMatMul(context, node);
   if (npu_done != 0) return npu_done > 0 ? kTfLiteOk : kTfLiteError;
+  EvalOpContext op_context(context, node);
   OpData* op_data = op_context.op_data;
   const TfLiteEvalTensor* lhs = op_context.lhs;
   const TfLiteEvalTensor* rhs = op_context.rhs;
@@ -646,10 +617,9 @@ TfLiteStatus BatchMatMulEval(TfLiteContext* context, TfLiteNode* node) {
 
 }  // namespace
 
-// The NPU job of a BATCH_MATMUL node as NpuBatchMatMul runs it (head 0;
-// head h at a + h * M * K, b + h * K * N, c + h * M * N), false when it is
-// not that form. For attn_fuse.cc.
-bool BatchMatMulNpuJob(TfLiteContext* context, TfLiteNode* node, npu::GemmJob* j, int* heads) {
+namespace {
+
+bool MakeNpuJob(TfLiteContext* context, TfLiteNode* node, npu::GemmJob* j, int* heads) {
   EvalOpContext op_context(context, node);
   const OpData& op_data = *op_context.op_data;
   const TfLiteEvalTensor* lhs = op_context.lhs;
@@ -694,6 +664,25 @@ bool BatchMatMulNpuJob(TfLiteContext* context, TfLiteNode* node, npu::GemmJob* j
   j->shift = q.output_shift;
   j->coh_a = j->coh_b = j->coh_c = false;
   *heads = batches;
+  return true;
+}
+
+}  // namespace
+
+// The NPU job of a BATCH_MATMUL node (head 0; head h at a + h * M * K,
+// b + h * K * N, c + h * M * N), false when the CPU must do it. Kept after
+// the first call; only from an Eval (the tensors have their memory then).
+// Also for attn_fuse.cc.
+bool BatchMatMulNpuJob(TfLiteContext* context, TfLiteNode* node, npu::GemmJob* j, int* heads) {
+  OpData* d = static_cast<OpData*>(node->user_data);
+  if (d->npu_state == OpData::kNpuUnknown) {
+    d->npu_job = npu::GemmJob();
+    d->npu_state = MakeNpuJob(context, node, &d->npu_job, &d->npu_heads) ? OpData::kNpuYes
+                                                                       : OpData::kNpuNo;
+  }
+  if (d->npu_state != OpData::kNpuYes) return false;
+  *j = d->npu_job;
+  *heads = d->npu_heads;
   return true;
 }
 
